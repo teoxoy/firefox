@@ -15,6 +15,8 @@ use crate::{
 use futures_util::StreamExt;
 use nsstring::{nsACString, nsCString};
 use scopeguard::{guard, ScopeGuard};
+use xpcom::interfaces::nsIEventTarget;
+use xpcom::RefPtr;
 
 use wgc::{
     error::EmptyErrorScopeStack,
@@ -40,7 +42,7 @@ use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::raw::{c_char, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[allow(unused_imports)]
@@ -309,6 +311,213 @@ pub struct Global {
     /// descriptors here are not necessarily valid; they must still only be passed to validating
     /// wgpu-core APIs.
     swap_chain_configs: Mutex<HashMap<SwapChainId, TextureDescriptor<'static>>>,
+
+    /// The XPCOM task queue for polling wgpu-core devices.
+    ///
+    /// All polling of wgpu devices should be done by spawning async
+    /// tasks onto this queue, using the `moz_task` crate's `spawn`
+    /// functions.
+    ///
+    /// We would like to run wgpu_core poll calls on the XPCOM background I/O
+    /// pool, since that is designed for work that may block, it automatically
+    /// starts up and shuts down threads as necessary, and it shares the thread
+    /// pool with the rest of Firefox (or the GPU process, at least).
+    ///
+    /// However, the background I/O pool may have more than one thread, and does
+    /// not promise to run runnables one at a time, whereas WebGPU only ever
+    /// needs to have one wgpu-core poll call going at a time per wgpu-core
+    /// Device. To enforce one-at-a-time execution for our poll calls, we create
+    /// this XPCOM task queue targeting the background I/O pool.
+    ///
+    /// Usually poll requests will be enqueued in order of increasing submission
+    /// index, but even if they're not, waiting for a later index processes any
+    /// work completed for earlier indices too, so that's fine.
+    ///
+    /// For the time being, we actually only run one poll call at a time per
+    /// Global. This could mean that one Device ends up waiting for another
+    /// Device's work unnecessarily, but it's a bit simpler to have a single
+    /// queue, and usually they're all the same GPU anyway, so this is probably
+    /// fine for now.
+    poll_queue: RefPtr<nsIEventTarget>,
+}
+
+/// Report an error, if any, from polling a wgpu-core device.
+///
+/// This may be called from any thread.
+///
+/// There's no content-visible way to report these: none of them are
+/// associated with a particular API call.
+fn report_poll_error(context: &str, result: Result<wgt::PollStatus, wgc::device::WaitIdleError>) {
+    match result {
+        Ok(_) => {}
+        // wgpu-core has already lost the device, which invokes the device
+        // lost callback, so content will hear about it that way.
+        Err(err @ wgc::device::WaitIdleError::Device(_)) => {
+            log::warn!("{context}: {err}");
+        }
+        // This means we've made a mistake about which submission indices we
+        // wait for.
+        Err(err) => {
+            log::error!("{context}: {err}");
+            let msg = CString::new(format!("{context}: {err}")).unwrap();
+            unsafe { gfx_critical_note(msg.as_ptr()) };
+        }
+    }
+}
+
+impl Global {
+    /// Poll `device` on a background I/O thread.
+    ///
+    /// Poll `device` until the submission indicated by `wait_for` has finished
+    /// running on the GPU.
+    ///
+    /// The background task owns `device`, so it doesn't matter if the
+    /// device's id is dropped from the registry while the task is pending.
+    ///
+    /// Use `name` as the name of the XPCOM runnable that polls the device.
+    fn poll_in_background(
+        &self,
+        name: &'static str,
+        device: Arc<wgc::device::Device>,
+        wait_for: wgc::SubmissionIndex,
+    ) {
+        moz_task::spawn_onto_blocking(name, &self.poll_queue, async move {
+            loop {
+                let poll_type = wgt::PollType::Wait {
+                    submission_index: Some(wait_for),
+                    timeout: Some(Duration::from_secs(60)),
+                };
+                match device.poll(poll_type) {
+                    // The submission may legitimately take a long time, and
+                    // its callbacks won't be invoked unless someone polls for
+                    // it, so keep waiting.
+                    Err(wgc::device::WaitIdleError::Timeout) => {
+                        log::warn!("{name}: still waiting for submission {wait_for}");
+                    }
+                    result => {
+                        report_poll_error(name, result);
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Do a non-blocking poll of `device` on the calling thread.
+    ///
+    /// This processes whatever work has finished at this point, invoking any
+    /// callbacks that are ready.
+    ///
+    /// We do this on the calling thread, rather than with `poll_in_background`,
+    /// because `poll_queue` runs one poll at a time: a non-blocking poll queued
+    /// there would have to wait for any blocking poll ahead of it to finish,
+    /// even though the callbacks it would invoke may be ready right now.
+    /// wgpu-core permits concurrent polls of the same device from different
+    /// threads.
+    fn poll_now(device: &wgc::device::Device) {
+        report_poll_error("wgpu non-blocking poll", device.poll(wgt::PollType::Poll));
+    }
+
+    /// Poll `device` as needed for a callback that depends on submission `index`.
+    ///
+    /// `index` should be the submission index returned by a wgpu-core
+    /// operation that registers a callback, like `buffer_map_async` or
+    /// `queue_on_submitted_work_done`. Zero means that the callback doesn't
+    /// depend on any submission: wgpu-core has queued it to be invoked by the
+    /// next poll of `device`.
+    ///
+    /// It might seem sufficient to just do a non-blocking poll here, on the
+    /// theory that if the callback isn't ready yet, it must be waiting for some
+    /// submission made by `queue_submit_and_poll`, which has already arranged
+    /// to poll for it. But wgpu-core also makes submissions of its own, which
+    /// this module never sees: `buffer_map_async` and
+    /// `queue_on_submitted_work_done` flush pending writes to the GPU as a new
+    /// submission. Pending writes include data from `queue_write_buffer` and
+    /// `queue_write_texture`, and also the zero buffer initialization that
+    /// `Queue::new` records for every new queue, so even the first
+    /// `queue_on_submitted_work_done` call on a new device makes such a
+    /// submission. Nothing else would ever poll for it, so its callbacks would
+    /// never be invoked. So instead, we poll for exactly the index that
+    /// wgpu-core returns.
+    ///
+    /// If `index` is non-zero, wait for it in the background. Otherwise, poll
+    /// now, on this thread; see `poll_now` for why.
+    fn poll_for_callback(
+        &self,
+        name: &'static str,
+        device: &Arc<wgc::device::Device>,
+        index: wgc::SubmissionIndex,
+    ) {
+        if index == 0 {
+            Self::poll_now(device);
+        } else {
+            self.poll_in_background(name, device.clone(), index);
+        }
+    }
+
+    /// Submit `command_buffer_ids` to `queue_id`, and arrange to poll for
+    /// their completion.
+    ///
+    /// All code in this module that submits work to a queue should use this
+    /// function, so that resources are cleaned up and callbacks are invoked
+    /// once the submission finishes running on the GPU. (This doesn't cover
+    /// submissions that wgpu-core makes internally; see `poll_for_callback`.)
+    ///
+    /// Return the submission's index if the work was handed to the GPU, or
+    /// `None` if it wasn't. This is not the same as reporting whether an error
+    /// occurred: wgpu-core returns `None` only if the submission failed before
+    /// reaching the GPU (for example, because a command buffer was invalid or
+    /// the device was lost), but returns the index if the work was submitted,
+    /// even if it then reports an error. Either way, wgpu-core has already
+    /// reported any error to the device. We poll exactly when there is a
+    /// submission for the GPU to complete.
+    fn queue_submit_and_poll(
+        &self,
+        queue_id: id::QueueId,
+        command_buffer_ids: &[id::CommandBufferId],
+    ) -> Option<wgc::SubmissionIndex> {
+        use wgc::resource::ParentDevice as _;
+
+        let submission_index_opt = self.queue_submit(queue_id, command_buffer_ids);
+        if let Some(submission_index) = submission_index_opt {
+            let device = self.resolve_queue_id(queue_id).device().clone();
+            self.poll_in_background("wgpu poll for queue submission", device, submission_index);
+        }
+        submission_index_opt
+    }
+
+    /// Request that a buffer be mapped, and arrange to poll for its readiness.
+    ///
+    /// Map the `size` bytes starting at `offset` in `buffer_id` to be accessed
+    /// according to `mode`, invoking `callback` when the mapping is ready.
+    ///
+    /// Arrange for the buffer's device to be polled as necessary to ensure
+    /// that the mapping is reported promptly.
+    ///
+    /// Pass along the result from `Global::buffer_map_async`.
+    fn map_buffer_and_poll(
+        &self,
+        buffer_id: id::BufferId,
+        mode: wgpu_core_remote_types::MapMode,
+        start: wgt::BufferAddress,
+        size: Option<wgt::BufferAddress>,
+        callback: Option<BufferMapCallback>,
+    ) -> Option<wgc::SubmissionIndex> {
+        use wgc::resource::ParentDevice as _;
+
+        let result = self.buffer_map_async(buffer_id, mode, start, size, callback);
+
+        // We can't know whether future API activity will ever request a poll,
+        // so we must do so here. If `buffer_map_async` returned `None`, it has
+        // already invoked the callback with an error.
+        if let Some(index) = result {
+            let device = self.resolve_buffer_id(buffer_id).device().clone();
+            self.poll_for_callback("wgpu poll for buffer mapping", &device, index);
+        }
+
+        result
+    }
 }
 
 impl std::ops::Deref for Global {
@@ -377,10 +586,21 @@ pub extern "C" fn wgpu_server_new(owner: WebGPUParentPtr) -> *mut Global {
         },
         Some(build_telemetry_struct()),
     );
+
+    // Create a queue for polling requests. See the doc comment for
+    // `Global::poll_queue` for details.
+    let poll_queue = moz_task::create_background_task_queue(c"wgpu polling")
+        .expect("failed to create wgpu polling task queue");
+
+    // Upcast from `nsISerialEventTarget` to `nsIEventTarget`, which is what all
+    // the `spawn` functions want.
+    let poll_queue: RefPtr<nsIEventTarget> = RefPtr::new(poll_queue.coerce());
+
     let global = Global {
         owner,
         global,
         swap_chain_configs: Mutex::new(HashMap::new()),
+        poll_queue,
     };
     Box::into_raw(Box::new(global))
 }
@@ -394,11 +614,6 @@ pub extern "C" fn wgpu_server_new(owner: WebGPUParentPtr) -> *mut Global {
 pub unsafe extern "C" fn wgpu_server_delete(global: *mut Global) {
     log::info!("Terminating WGPU server");
     let _ = unsafe { Box::from_raw(global) };
-}
-
-#[no_mangle]
-pub extern "C" fn wgpu_server_poll_all_devices(global: &Global, force_wait: bool) {
-    global.poll_all_devices(force_wait).unwrap();
 }
 
 #[no_mangle]
@@ -1051,10 +1266,12 @@ pub unsafe extern "C" fn wgpu_server_buffer_map(
     let mode = map_mode.to_wgrt();
     let callback: Option<BufferMapCallback> = Some(Box::new(move |result| {
         // Send the map result from whatever thread this callback is running
-        // on to the task we spawned above.
-        map_result_sender.send(result).unwrap();
+        // on to the task we spawned above. Sending fails only if that task
+        // is gone, because this thread has shut down.
+        let _ = map_result_sender.send(result);
     }));
-    let _submission_idx_opt = global.buffer_map_async(buffer_id, mode, start, Some(size), callback);
+    let _submission_idx_opt =
+        global.map_buffer_and_poll(buffer_id, mode, start, Some(size), callback);
 }
 
 /// Map a buffer, blocking until it is ready for access.
@@ -1063,67 +1280,43 @@ pub unsafe extern "C" fn wgpu_server_buffer_map(
 /// according to `map_mode`, blocking the calling thread until the mapping is
 /// ready.
 ///
-/// This function actually blocks the calling thread until the GPU has completed
-/// all previously submitted work, even if the buffer is actually available
-/// right now. In practice, this function is generally used immediately after
-/// submitted work that writes data to the buffer, so this shouldn't be much of
-/// a problem.
-///
-/// All ids are looked up using `global`. The buffer `buffer_id` must belong to
-/// `device_id`.
+/// If the mapping must wait for a submission, the wait happens on
+/// `Global::poll_queue`, which runs one poll at a time, so this function may
+/// also wait for earlier submissions to finish. In practice, this function is
+/// generally used immediately after submitting work that writes data to the
+/// buffer, so this shouldn't be much of a problem.
 ///
 /// Return a `BufferMapAsyncStatus` to indicate success or failure.
 #[no_mangle]
 pub extern "C" fn wgpu_server_buffer_map_blocking(
     global: &Global,
-    device_id: id::DeviceId,
     buffer_id: id::BufferId,
     offset: wgt::BufferAddress,
     size: wgt::BufferAddress,
     map_mode: HostMap,
 ) -> BufferMapAsyncStatus {
-    // Arrange to pass the map status back to this function. The whole Arc/OnceLock
-    // song and dance is required because `buffer_map_async` assumes that the
-    // poll might happen on another thread.
-    let status_passback = Arc::new(OnceLock::new());
+    // Create a channel that this thread can block on to wait for the mapping to
+    // finish.
+    //
+    // Whereas the other mapping code in this module uses the oneshot channel
+    // type from `futures_channel`, this function needs to (synchronously) block
+    // the calling thread until the result is available. The right tool for that
+    // is a classic `std::sync::mpsc` channel.
+    let (map_result_sender, map_result_receiver) = std::sync::mpsc::channel();
+
+    // Create a wgpu-core mapping callback that will send the result on the channel.
     let mode = map_mode.to_wgrt();
-    let callback: Option<BufferMapCallback> = Some(Box::new({
-        let status_passback = Arc::clone(&status_passback);
-        move |status| {
-            // unwrap: This callback is the only place that initializes the
-            // `OnceLock`, and it should only be invoked once.
-            status_passback.set(status).unwrap();
-        }
+    let callback: Option<BufferMapCallback> = Some(Box::new(move |status| {
+        map_result_sender.send(status).unwrap();
     }));
 
-    // Submit the map request, and note its submission index.
-    let submission_index;
-    match global.buffer_map_async(buffer_id, mode, offset, Some(size), callback) {
-        Some(i) => {
-            submission_index = i;
-        }
-        None => {
-            return BufferMapAsyncStatus::Error;
-        }
-    }
+    // Submit the map request. If it fails, `buffer_map_async` has already
+    // invoked the callback with the error, so we can just fall through and
+    // receive it below.
+    let _ = global.map_buffer_and_poll(buffer_id, mode, offset, Some(size), callback);
 
-    // Wait until the map request submission is done.
-    let poll_type = wgt::PollType::Wait {
-        submission_index: Some(submission_index),
-        timeout: Some(Duration::from_secs(60)),
-    };
-    if let Err(err) = global.device_poll(device_id, poll_type) {
-        return BufferMapAsyncStatus::from(Err(err));
-    }
-
-    // We could just lock the mutex and unwrap the status, but let's take it
-    // step by step and check everything is as we expect.
-
-    // unwrap: `status_passback` should be the only owner of the `Arc`.
-    let status_oncelock = Arc::into_inner(status_passback).unwrap();
-
-    // unwrap: the `OnceLock` should have been initialized.
-    let status_result = status_oncelock.into_inner().unwrap();
+    // Block until the buffer has been mapped.
+    let status_result = map_result_receiver.recv().unwrap();
 
     BufferMapAsyncStatus::from(status_result)
 }
@@ -2782,12 +2975,14 @@ fn process_buffer_map(global: &Global, msg: Message, response_byte_buf: &mut Byt
     .detach();
 
     let mode = mode.to_wgrt();
+    // Create a wgpu_core mapping callback that sends the mapping result on the
+    // channel. Since the channel takes care of synchronization, we don't care
+    // what thread `callback` runs on. Sending fails only if the receiving
+    // task is gone, because this thread has shut down.
     let callback: Option<BufferMapCallback> = Some(Box::new(move |result| {
-        // Send the map result from whatever thread this callback is running
-        // on to the task we spawned above.
-        map_result_sender.send(result).unwrap();
+        let _ = map_result_sender.send(result);
     }));
-    global.buffer_map_async(buffer_id, mode, offset, Some(size), callback);
+    global.map_buffer_and_poll(buffer_id, mode, offset, Some(size), callback);
 }
 
 // Process one WebGPU message
@@ -2986,6 +3181,12 @@ unsafe fn process_message(
                     global.queue_write_texture(queue_id, &dst, data, &layout, &size);
                 }
             }
+
+            // We shouldn't request a poll here: `queue_write_texture` and
+            // `queue_write_buffer` don't return a submission index, and a
+            // non-blocking poll probably won't do anything since the write
+            // probably hasn't completed. (And also, wgpu-core buffers writes
+            // until the next queue submission...)
         }
         msg @ Message::BufferMap { .. } => {
             process_buffer_map(global, msg, response_byte_buf);
@@ -3009,7 +3210,7 @@ unsafe fn process_message(
             external_texture_source_ids.len(),
         ),
         Message::QueueOnSubmittedWorkDone {
-            device_id: _,
+            device_id,
             queue_id,
         } => {
             let closure = wgpu_parent_build_submitted_work_done_closure(global.owner, queue_id);
@@ -3019,11 +3220,21 @@ unsafe fn process_message(
                 (closure.callback)(closure.user_data)
             })
             .detach();
-            global.queue_on_submitted_work_done(
+            let index = global.queue_on_submitted_work_done(
                 queue_id,
                 Box::new(move || {
-                    work_done_sender.send(()).unwrap();
+                    // Sending fails only if the receiving task is gone,
+                    // because this thread has shut down.
+                    let _ = work_done_sender.send(());
                 }),
+            );
+
+            // We can't know whether future API activity will ever request a
+            // poll, so we must do so here.
+            global.poll_for_callback(
+                "wgpu poll for onSubmittedWorkDone",
+                &global.resolve_device_id(device_id),
+                index,
             );
         }
 
@@ -3146,7 +3357,11 @@ unsafe fn process_message(
         Message::DestroyExternalTextureSource(id) => {
             wgpu_parent_destroy_external_texture_source(global.owner, id);
         }
-        Message::DestroyDevice(id) => global.device_destroy(id),
+        Message::DestroyDevice(id) => {
+            global.device_destroy(id);
+            // Ensure that the device loss callback gets invoked.
+            Global::poll_now(&global.resolve_device_id(id));
+        }
 
         Message::DropAdapter(id) => {
             global.adapter_remove(id);
@@ -3273,7 +3488,7 @@ pub extern "C" fn wgpu_server_submit_copy_texture_to_buffer(
         &CommandBufferDescriptor { label: None },
         command_buffer_id,
     );
-    global.queue_submit(queue_id, &[command_buffer_id]);
+    global.queue_submit_and_poll(queue_id, &[command_buffer_id]);
 
     global.command_encoder_remove(command_encoder_id);
     global.command_buffer_remove(command_buffer_id);
@@ -3311,6 +3526,11 @@ pub unsafe extern "C" fn wgpu_server_queue_write_texture(
         let msg = CString::new(format!("write_texture() failed: {:?}", err)).unwrap();
         unsafe { gfx_critical_note(msg.as_ptr()) };
     }
+
+    // We shouldn't request a poll here: `queue_write_texture` doesn't return a
+    // submission index, and a non-blocking poll probably won't do anything
+    // since the write probably hasn't completed. (And also, wgpu-core buffers
+    // writes until the next queue submission...)
 }
 
 /// A raw `VkSemaphore`, or 0 for null. Defined on all platforms so that
@@ -3386,7 +3606,7 @@ pub unsafe extern "C" fn wgpu_server_queue_submit(
     signal_semaphores: FfiSlice<'_, VkSemaphoreHandle>,
 ) -> u64 {
     let submission_index_opt =
-        global.queue_submit(queue_id, unsafe { command_buffer_ids.as_slice() });
+        global.queue_submit_and_poll(queue_id, unsafe { command_buffer_ids.as_slice() });
 
     #[cfg(target_os = "linux")]
     {
