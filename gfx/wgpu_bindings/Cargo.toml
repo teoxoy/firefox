@@ -96,6 +96,7 @@ serde = "1"
 serde_json = "1"
 thiserror = "2"
 nsstring = { path = "../../xpcom/rust/nsstring" }
+gecko-profiler = { path = "../../tools/profiler/rust-api" }
 static_prefs = { path = "../../modules/libpref/init/static_prefs" }
 arrayvec = "0.7"
 glean = { workspace = true }

@@ -9498,6 +9498,7 @@ dependencies = [
  "firefox-on-glean",
  "futures-channel",
  "futures-util",
+ "gecko-profiler",
  "glean",
  "log",
  "moz_task",

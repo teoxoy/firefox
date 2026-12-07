@@ -64,6 +64,14 @@ struct default_delete<mozilla::webgpu::ffi::WGPUGlobal> {
   }
 };
 
+template <>
+struct default_delete<mozilla::webgpu::ffi::WGPUPresentProfilerGuard> {
+ public:
+  void operator()(mozilla::webgpu::ffi::WGPUPresentProfilerGuard* aPtr) const {
+    mozilla::webgpu::ffi::wgpu_server_present_profiler_guard_drop(aPtr);
+  }
+};
+
 }  // namespace std
 
 #endif  // WGPU_h

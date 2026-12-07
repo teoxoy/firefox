@@ -5,6 +5,7 @@
 using mozilla::webgpu::RawId from "mozilla/webgpu/WebGPUTypes.h";
 using mozilla::webgpu::ExternalTextureSourceDescriptor from "mozilla/webgpu/WebGPUTypes.h";
 [MoveOnly] using mozilla::ipc::MutableSharedMemoryHandle from "mozilla/ipc/SharedMemoryHandle.h";
+[MoveOnly] using mozilla::CrossProcessSemaphoreHandle from "mozilla/ipc/CrossProcessSemaphore.h";
 
 include "mozilla/ipc/ByteBufUtils.h";
 include "mozilla/layers/LayersMessageUtils.h";
@@ -38,6 +39,12 @@ parent:
 
 child:
   async ServerMessage(ByteBuf buf);
+
+  // Sent before the queue's device is reported as created. `header` holds a
+  // `QueueSubmitThrottleHeader`, and `wakeup` is signaled when it changes.
+  async SetQueueSubmitThrottle(RawId queueId,
+                               MutableSharedMemoryHandle header,
+                               CrossProcessSemaphoreHandle wakeup);
 
   async __delete__();
 };

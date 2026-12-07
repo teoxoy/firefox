@@ -6,11 +6,12 @@
 
 #include <memory>
 
+#include "Device.h"
 #include "LayerUserData.h"
+#include "Queue.h"
 #include "Utility.h"
 #include "gfxUtils.h"
 #include "ipc/WebGPUChild.h"
-#include "mozilla/ProfilerMarkers.h"
 #include "mozilla/SVGObserverUtils.h"
 #include "mozilla/StaticPrefs_privacy.h"
 #include "mozilla/dom/HTMLCanvasElement.h"
@@ -244,7 +245,8 @@ RefPtr<Texture> CanvasContext::GetCurrentTexture(ErrorResult& aRv) {
   return mCurrentTexture;
 }
 
-void CanvasContext::MaybeQueueSwapChainPresent() {
+void CanvasContext::MaybeQueueSwapChainPresent(
+    nsTArray<RawId>& aSwapChainTextures) {
   if (!mConfiguration) {
     return;
   }
@@ -252,7 +254,7 @@ void CanvasContext::MaybeQueueSwapChainPresent() {
   MOZ_ASSERT(mCurrentTexture);
 
   if (mCurrentTexture) {
-    mChild->NotifyWaitForSubmit(mCurrentTexture->GetId());
+    aSwapChainTextures.AppendElement(mCurrentTexture->GetId());
   }
 
   if (mPendingSwapChainPresent) {
@@ -269,6 +271,7 @@ void CanvasContext::MaybeQueueSwapChainPresent() {
 }
 
 Maybe<layers::SurfaceDescriptor> CanvasContext::SwapChainPresent() {
+  const uint64_t profilerStart = ffi::wgpu_raw_profiler_time();
   mPendingSwapChainPresent = false;
   if (!mChild || !mChild->CanSend() || mRemoteTextureOwnerId.isNothing() ||
       !mCurrentTexture) {
@@ -290,8 +293,11 @@ Maybe<layers::SurfaceDescriptor> CanvasContext::SwapChainPresent() {
     mNewTextureRequested = true;
   }
 
-  PROFILER_MARKER_UNTYPED("WebGPU: SwapChainPresent", GRAPHICS_WebGPU);
-  mChild->FlushQueuedMessages();
+  mChild->FlushQueuedMessages("SwapChainPresent");
+  // mConfiguration is set whenever mRemoteTextureOwnerId is.
+  ffi::wgpu_client_profile_present(
+      mRemoteTextureOwnerId->mId, mLastRemoteTextureId->mId,
+      mConfiguration->mDevice->GetQueue()->GetId(), profilerStart);
 
   return Some(layers::SurfaceDescriptorRemoteTexture(*mLastRemoteTextureId,
                                                      *mRemoteTextureOwnerId));
@@ -435,7 +441,7 @@ already_AddRefed<gfx::SourceSurface> CanvasContext::GetSurfaceSnapshot(
   // `GetSnapshot` is a synchronous API, but WebGPU requires that reading the
   // canvas reflect all submitted operations, so we need to flush any messages
   // that we have buffered above the IPC layer.
-  mChild->FlushQueuedMessages();
+  mChild->FlushQueuedMessages("GetSurfaceSnapshot");
   RefPtr<gfx::DataSourceSurface> snapshot = cm->GetSnapshot(
       cm->Id(), mChild->Id(), mRemoteTextureOwnerId, Some(commandEncoderId),
       Some(commandBufferId), snapshotFormat, /* aPremultiply */ false,

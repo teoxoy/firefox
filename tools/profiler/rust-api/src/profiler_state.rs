@@ -5,6 +5,7 @@
 //! Gecko profiler state.
 
 use crate::gecko_bindings::structs::ThreadProfilingFeatures;
+use crate::MarkerThreadId;
 
 /// Whether the Gecko profiler is currently active.
 /// A typical use of this API:
@@ -58,6 +59,19 @@ pub fn current_thread_is_being_profiled_for_markers() -> bool {
     current_thread_is_being_profiled(ThreadProfilingFeatures::Markers)
         || is_etw_collecting_markers()
         || is_perfetto_tracing()
+}
+
+/// Whether the Gecko Profiler can accept markers for `thread_id`, or for the
+/// current thread if `thread_id` is unspecified.
+#[inline]
+pub fn thread_is_being_profiled_for_markers(thread_id: MarkerThreadId) -> bool {
+    use crate::gecko_bindings::bindings;
+    match thread_id.0 {
+        None => current_thread_is_being_profiled_for_markers(),
+        Some(id) => unsafe {
+            bindings::gecko_profiler_thread_is_being_profiled_for_markers(id.get())
+        },
+    }
 }
 
 /// Returns the value of atomic `RacyFeatures::sActiveAndFeatures` from the C++ side.

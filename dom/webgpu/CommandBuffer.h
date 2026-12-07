@@ -34,7 +34,8 @@ class CommandBuffer final : public nsWrapperCache,
     return mExternalTextures;
   }
 
-  RawId Commit();
+  // Appends the swap chain textures this command buffer renders to.
+  RawId Commit(nsTArray<RawId>& aSwapChainTextures);
 
  private:
   virtual ~CommandBuffer();

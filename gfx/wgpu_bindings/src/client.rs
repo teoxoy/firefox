@@ -947,6 +947,7 @@ pub extern "C" fn wgpu_client_swap_chain_present(
         command_buffer_id,
         remote_texture_id,
         remote_texture_owner_id,
+        sent_at: crate::submit_throttle::wgpu_raw_profiler_time(),
     };
     client.queue_message(&message);
 }
@@ -979,6 +980,7 @@ pub extern "C" fn wgpu_client_queue_submit(
         Cow::Borrowed(unsafe { command_buffers.as_slice() }),
         Cow::Borrowed(unsafe { swap_chain_textures.as_slice() }),
         Cow::Borrowed(unsafe { external_texture_sources.as_slice() }),
+        crate::submit_throttle::wgpu_raw_profiler_time(),
     );
     client.queue_message(&message);
 }

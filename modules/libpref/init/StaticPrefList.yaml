@@ -6426,6 +6426,23 @@
 #endif
   mirror: once
 
+# How many submissions per GPUQueue may be in flight (sent but not finished by
+# the GPU) before GPUQueue.submit() blocks. 0 means unbounded. Read in the GPU
+# process when a device is created.
+- name: dom.webgpu.max-in-flight-submits-per-queue
+  type: RelaxedAtomicUint32
+  value: 16
+  mirror: always
+  rust: true
+
+# How many presented frames per WebGPU canvas may be unfinished on the GPU
+# before GPUQueue.submit() blocks. 0 means unbounded. Read like the above.
+- name: dom.webgpu.max-frames-in-flight-per-canvas
+  type: RelaxedAtomicUint32
+  value: 2
+  mirror: always
+  rust: true
+
 # For testing purposes, crash if we don't get a hardware adapter.
 - name: dom.webgpu.testing.assert-hardware-adapter
   type: RelaxedAtomicBool

@@ -62,7 +62,8 @@ void wgpu_child_send_messages(WGPUWebGPUChildPtr aChild, uint32_t aNrOfMessages,
   auto messages =
       ipc::ByteBuf(aSerializedMessages.data, aSerializedMessages.len,
                    aSerializedMessages.capacity);
-  c->SendSerializedMessages(aNrOfMessages, std::move(messages));
+  c->SendSerializedMessages(aNrOfMessages, std::move(messages),
+                            "message queue full");
 }
 
 void wgpu_child_resolve_request_adapter_promise(
@@ -286,6 +287,33 @@ ipc::IPCResult WebGPUChild::RecvServerMessage(const ipc::ByteBuf& aByteBuf) {
   return IPC_OK();
 }
 
+ipc::IPCResult WebGPUChild::RecvSetQueueSubmitThrottle(
+    RawId aQueueId, MutableSharedMemoryHandle&& aHeader,
+    CrossProcessSemaphoreHandle&& aWakeup) {
+  // A throttle that can't be set up leaves the queue unthrottled.
+  QueueSubmitWaiter waiter;
+  waiter.mMapping = aHeader.Map();
+  waiter.mHeader = ffi::wgpu_client_queue_submit_throttle_header(
+      waiter.mMapping.Address(), waiter.mMapping.Size());
+  waiter.mWakeup.reset(CrossProcessSemaphore::Create(std::move(aWakeup)));
+  if (!waiter.mHeader || !waiter.mWakeup) {
+    return IPC_OK();
+  }
+  waiter.mWakeup->CloseHandle();
+  mPendingQueueSubmitWaiters.insert_or_assign(aQueueId, std::move(waiter));
+  return IPC_OK();
+}
+
+QueueSubmitWaiter WebGPUChild::TakeQueueSubmitWaiter(RawId aQueueId) {
+  auto it = mPendingQueueSubmitWaiters.find(aQueueId);
+  if (it == mPendingQueueSubmitWaiters.end()) {
+    return {};
+  }
+  auto waiter = std::move(it->second);
+  mPendingQueueSubmitWaiters.erase(it);
+  return waiter;
+}
+
 void WebGPUChild::ScheduleFlushQueuedMessages() {
   if (mScheduledFlushQueuedMessages) {
     return;
@@ -313,12 +341,10 @@ void WebGPUChild::ScheduledFlushQueuedMessages() {
   MOZ_ASSERT(mScheduledFlushQueuedMessages);
   mScheduledFlushQueuedMessages = false;
 
-  PROFILER_MARKER_UNTYPED("WebGPU: ScheduledFlushQueuedMessages",
-                          GRAPHICS_WebGPU);
-  FlushQueuedMessages();
+  FlushQueuedMessages("scheduled flush");
 }
 
-void WebGPUChild::FlushQueuedMessages() {
+void WebGPUChild::FlushQueuedMessages(const char* aReason) {
   ipc::ByteBuf serialized_messages;
   auto nr_of_messages = ffi::wgpu_client_get_queued_messages(
       GetClient(), ToFFI(&serialized_messages));
@@ -326,13 +352,16 @@ void WebGPUChild::FlushQueuedMessages() {
     return;
   }
 
-  SendSerializedMessages(nr_of_messages, std::move(serialized_messages));
+  SendSerializedMessages(nr_of_messages, std::move(serialized_messages),
+                         aReason);
 }
 
 void WebGPUChild::SendSerializedMessages(uint32_t aNrOfMessages,
-                                         ipc::ByteBuf aSerializedMessages) {
-  PROFILER_MARKER_FMT("WebGPU: SendSerializedMessages", GRAPHICS_WebGPU, {},
-                      "messages: {}", aNrOfMessages);
+                                         ipc::ByteBuf aSerializedMessages,
+                                         const char* aReason) {
+  AUTO_PROFILER_MARKER_FMT(
+      ffi::wgpu_profiler_row_name(ffi::WGPUProfilerRow_SendMessages),
+      GRAPHICS_WebGPU, {}, "messages: {}, reason: {}", aNrOfMessages, aReason);
 
   bool sent =
       SendMessages(aNrOfMessages, std::move(aSerializedMessages),
@@ -687,26 +716,8 @@ void WebGPUChild::ClearActorState() {
     }
     mPendingOnSubmittedWorkDonePromises.clear();
   }
-}
 
-void WebGPUChild::QueueSubmit(
-    RawId aSelfId, nsTArray<RawId>& aCommandBuffers,
-    const nsTArray<RawId>& aUsedExternalTextureSources) {
-  ffi::wgpu_client_queue_submit(
-      GetClient(), aSelfId,
-      {aCommandBuffers.Elements(), aCommandBuffers.Length()},
-      {mSwapChainTexturesWaitingForSubmit.Elements(),
-       mSwapChainTexturesWaitingForSubmit.Length()},
-      {aUsedExternalTextureSources.Elements(),
-       aUsedExternalTextureSources.Length()});
-  mSwapChainTexturesWaitingForSubmit.Clear();
-
-  PROFILER_MARKER_UNTYPED("WebGPU: QueueSubmit", GRAPHICS_WebGPU);
-  FlushQueuedMessages();
-}
-
-void WebGPUChild::NotifyWaitForSubmit(RawId aTextureId) {
-  mSwapChainTexturesWaitingForSubmit.AppendElement(aTextureId);
+  mPendingQueueSubmitWaiters.clear();
 }
 
 }  // namespace mozilla::webgpu

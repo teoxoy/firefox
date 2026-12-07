@@ -39,6 +39,10 @@ void gecko_profiler_unregister_thread();
 bool gecko_profiler_current_thread_is_registered(
     ThreadProfilingFeatures aThreadProfilingFeatures);
 
+// Thread ids are passed as `ProfilerThreadId` numbers, 0 for unspecified.
+uint64_t gecko_profiler_current_thread_id();
+bool gecko_profiler_thread_is_being_profiled_for_markers(uint64_t aThreadId);
+
 void gecko_profiler_construct_label(mozilla::AutoProfilerLabel* aAutoLabel,
                                     JS::ProfilingCategoryPair aCategoryPair);
 void gecko_profiler_destruct_label(mozilla::AutoProfilerLabel* aAutoLabel);
@@ -94,6 +98,8 @@ void gecko_profiler_marker_schema_set_all_labels(mozilla::MarkerSchema* aSchema,
                                                  size_t aLabelLength);
 void gecko_profiler_marker_schema_set_stack_based(
     mozilla::MarkerSchema* aSchema);
+void gecko_profiler_marker_schema_set_color_field(
+    mozilla::MarkerSchema* aSchema, const char* aKey, size_t aKeyLength);
 
 // MarkerSchema methods for adding key/key-label values.
 void gecko_profiler_marker_schema_add_key_format(
@@ -147,19 +153,19 @@ void gecko_profiler_add_marker_untyped(
     const char* aName, size_t aNameLength,
     mozilla::baseprofiler::ProfilingCategoryPair aCategoryPair,
     mozilla::MarkerTiming* aMarkerTiming,
-    mozilla::StackCaptureOptions aStackCaptureOptions);
+    mozilla::StackCaptureOptions aStackCaptureOptions, uint64_t aThreadId);
 void gecko_profiler_add_marker_text(
     const char* aName, size_t aNameLength,
     mozilla::baseprofiler::ProfilingCategoryPair aCategoryPair,
     mozilla::MarkerTiming* aMarkerTiming,
-    mozilla::StackCaptureOptions aStackCaptureOptions, const char* aText,
-    size_t aTextLength);
+    mozilla::StackCaptureOptions aStackCaptureOptions, uint64_t aThreadId,
+    const char* aText, size_t aTextLength);
 void gecko_profiler_add_marker(
     const char* aName, size_t aNameLength,
     mozilla::baseprofiler::ProfilingCategoryPair aCategoryPair,
     mozilla::MarkerTiming* aMarkerTiming,
-    mozilla::StackCaptureOptions aStackCaptureOptions, uint8_t aMarkerTag,
-    const uint8_t* aPayload, size_t aPayloadSize);
+    mozilla::StackCaptureOptions aStackCaptureOptions, uint64_t aThreadId,
+    uint8_t aMarkerTag, const uint8_t* aPayload, size_t aPayloadSize);
 
 }  // extern "C"
 

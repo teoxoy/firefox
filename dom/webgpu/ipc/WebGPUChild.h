@@ -10,10 +10,12 @@
 
 #include "mozilla/MozPromise.h"
 #include "mozilla/WeakPtr.h"
+#include "mozilla/ipc/CrossProcessSemaphore.h"
 #include "mozilla/webgpu/Adapter.h"
 #include "mozilla/webgpu/Device.h"
 #include "mozilla/webgpu/Instance.h"
 #include "mozilla/webgpu/PWebGPUChild.h"
+#include "mozilla/webgpu/QueueSubmitWaiter.h"
 #include "mozilla/webgpu/SupportedFeatures.h"
 #include "mozilla/webgpu/SupportedLimits.h"
 #include "mozilla/webgpu/ffi/wgpu.h"
@@ -110,14 +112,16 @@ class WebGPUChild final : public PWebGPUChild {
   void RegisterDevice(Device* const aDevice);
   void UnregisterDevice(RawId aDeviceId);
 
-  void QueueSubmit(RawId aSelfId, nsTArray<RawId>& aCommandBuffers,
-                   const nsTArray<RawId>& aUsedExternalTextureSources);
-  void NotifyWaitForSubmit(RawId aTextureId);
+  // Unlike CanSend(), stays accurate while this thread is blocked: the actor
+  // only learns that the GPU process died from a task on this thread.
+  bool IsChannelOpen() { return GetIPCChannel()->CanSend(); }
 
   static void JsWarning(nsIGlobalObject* aGlobal, const nsACString& aMessage);
 
+  // aReason says why the messages are sent, for the profiler.
   void SendSerializedMessages(uint32_t aNrOfMessages,
-                              ipc::ByteBuf aSerializedMessages);
+                              ipc::ByteBuf aSerializedMessages,
+                              const char* aReason);
 
   void HandleUncapturedError(RawId aDeviceId, ffi::WGPUFfiErrorFilter aType,
                              const nsACString& aMessage);
@@ -141,8 +145,6 @@ class WebGPUChild final : public PWebGPUChild {
   ///   (see the call to `KeepAliveIfHasListenersFor` in its constructor).
   std::unordered_map<RawId, WeakPtr<Device>> mDeviceMap;
 
-  nsTArray<RawId> mSwapChainTexturesWaitingForSubmit;
-
   bool mScheduledFlushQueuedMessages = false;
   void ScheduledFlushQueuedMessages();
   nsTArray<ipc::ByteBuf> mQueuedDataBuffers;
@@ -163,16 +165,24 @@ class WebGPUChild final : public PWebGPUChild {
   // we know these will be resolved FIFO.
   std::unordered_map<ffi::WGPUQueueId, std::deque<RefPtr<dom::Promise>>>
       mPendingOnSubmittedWorkDonePromises;
+  // Held until the queue's `Queue` object is created.
+  std::unordered_map<RawId, QueueSubmitWaiter> mPendingQueueSubmitWaiters;
 
   void ClearActorState();
 
  public:
   ipc::IPCResult RecvServerMessage(const ipc::ByteBuf& aByteBuf);
+  ipc::IPCResult RecvSetQueueSubmitThrottle(
+      RawId aQueueId, MutableSharedMemoryHandle&& aHeader,
+      CrossProcessSemaphoreHandle&& aWakeup);
+
+  QueueSubmitWaiter TakeQueueSubmitWaiter(RawId aQueueId);
 
   size_t QueueDataBuffer(ipc::ByteBuf&& bb);
   size_t QueueShmemHandle(ipc::MutableSharedMemoryHandle&& handle);
   void ScheduleFlushQueuedMessages();
-  void FlushQueuedMessages();
+  // aReason says why the messages are sent, for the profiler.
+  void FlushQueuedMessages(const char* aReason);
 
   void ActorDestroy(ActorDestroyReason) override;
 

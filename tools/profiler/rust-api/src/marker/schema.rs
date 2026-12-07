@@ -118,6 +118,20 @@ impl MarkerSchema {
         self
     }
 
+    /// Color each marker in the marker chart by the value of its `key`
+    /// element, a graph color name like "yellow". Markers without it keep the
+    /// default color.
+    pub fn set_color_field(&mut self, key: &str) -> &mut Self {
+        unsafe {
+            bindings::gecko_profiler_marker_schema_set_color_field(
+                self.ptr,
+                key.as_ptr() as *const c_char,
+                key.len(),
+            );
+        }
+        self
+    }
+
     // Each data element that is streamed by `stream_json_marker_data()` can be
     // displayed as indicated by using one of the `add_...` function below.
     // Each `add...` will add a line in the full marker description. Parameters:

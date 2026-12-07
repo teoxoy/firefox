@@ -29,6 +29,20 @@ bool gecko_profiler_current_thread_is_registered(
       false);
 }
 
+static ProfilerThreadId ThreadIdFromNumber(uint64_t aThreadId) {
+  return ProfilerThreadId::FromNumber(
+      static_cast<ProfilerThreadId::NumberType>(aThreadId));
+}
+
+uint64_t gecko_profiler_current_thread_id() {
+  return profiler_current_thread_id().ToNumber();
+}
+
+bool gecko_profiler_thread_is_being_profiled_for_markers(uint64_t aThreadId) {
+  return profiler_thread_is_being_profiled_for_markers(
+      ThreadIdFromNumber(aThreadId));
+}
+
 void gecko_profiler_construct_label(mozilla::AutoProfilerLabel* aAutoLabel,
                                     JS::ProfilingCategoryPair aCategoryPair) {
   new (aAutoLabel) mozilla::AutoProfilerLabel(
@@ -165,6 +179,11 @@ void gecko_profiler_marker_schema_set_stack_based(
   aSchema->SetIsStackBased();
 }
 
+void gecko_profiler_marker_schema_set_color_field(
+    mozilla::MarkerSchema* aSchema, const char* aKey, size_t aKeyLength) {
+  aSchema->SetColorField(std::string(aKey, aKeyLength));
+}
+
 void gecko_profiler_marker_schema_add_key_format(
     mozilla::MarkerSchema* aSchema, const char* aKey, size_t aKeyLength,
     mozilla::MarkerSchema::Format aFormat) {
@@ -255,31 +274,36 @@ void gecko_profiler_json_writer_null_property(
   aWriter->NullProperty(mozilla::Span(aName, aNameLength));
 }
 
+static mozilla::MarkerOptions MakeMarkerOptions(
+    mozilla::MarkerTiming* aMarkerTiming,
+    mozilla::StackCaptureOptions aStackCaptureOptions, uint64_t aThreadId) {
+  return mozilla::MarkerOptions(
+      std::move(*aMarkerTiming),
+      mozilla::MarkerStack::WithCaptureOptions(aStackCaptureOptions),
+      mozilla::MarkerThreadId(ThreadIdFromNumber(aThreadId)));
+}
+
 void gecko_profiler_add_marker_untyped(
     const char* aName, size_t aNameLength,
     mozilla::baseprofiler::ProfilingCategoryPair aCategoryPair,
     mozilla::MarkerTiming* aMarkerTiming,
-    mozilla::StackCaptureOptions aStackCaptureOptions) {
+    mozilla::StackCaptureOptions aStackCaptureOptions, uint64_t aThreadId) {
   profiler_add_marker(
       mozilla::ProfilerString8View(aName, aNameLength),
       mozilla::MarkerCategory{aCategoryPair},
-      mozilla::MarkerOptions(
-          std::move(*aMarkerTiming),
-          mozilla::MarkerStack::WithCaptureOptions(aStackCaptureOptions)));
+      MakeMarkerOptions(aMarkerTiming, aStackCaptureOptions, aThreadId));
 }
 
 void gecko_profiler_add_marker_text(
     const char* aName, size_t aNameLength,
     mozilla::baseprofiler::ProfilingCategoryPair aCategoryPair,
     mozilla::MarkerTiming* aMarkerTiming,
-    mozilla::StackCaptureOptions aStackCaptureOptions, const char* aText,
-    size_t aTextLength) {
+    mozilla::StackCaptureOptions aStackCaptureOptions, uint64_t aThreadId,
+    const char* aText, size_t aTextLength) {
   profiler_add_marker(
       mozilla::ProfilerString8View(aName, aNameLength),
       mozilla::MarkerCategory{aCategoryPair},
-      mozilla::MarkerOptions(
-          std::move(*aMarkerTiming),
-          mozilla::MarkerStack::WithCaptureOptions(aStackCaptureOptions)),
+      MakeMarkerOptions(aMarkerTiming, aStackCaptureOptions, aThreadId),
       geckoprofiler::markers::TextMarker{},
       mozilla::ProfilerString8View(aText, aTextLength));
 }
@@ -288,15 +312,11 @@ void gecko_profiler_add_marker(
     const char* aName, size_t aNameLength,
     mozilla::baseprofiler::ProfilingCategoryPair aCategoryPair,
     mozilla::MarkerTiming* aMarkerTiming,
-    mozilla::StackCaptureOptions aStackCaptureOptions, uint8_t aMarkerTag,
-    const uint8_t* aPayload, size_t aPayloadSize) {
-  // Copy the marker timing and create the marker option.
-  mozilla::MarkerOptions markerOptions(
-      std::move(*aMarkerTiming),
-      mozilla::MarkerStack::WithCaptureOptions(aStackCaptureOptions));
+    mozilla::StackCaptureOptions aStackCaptureOptions, uint64_t aThreadId,
+    uint8_t aMarkerTag, const uint8_t* aPayload, size_t aPayloadSize) {
+  mozilla::MarkerOptions markerOptions =
+      MakeMarkerOptions(aMarkerTiming, aStackCaptureOptions, aThreadId);
 
-  // Currently it's not possible to add a threadId option, but we will
-  // have it soon.
   if (markerOptions.ThreadId().IsUnspecified()) {
     // If yet unspecified, set thread to this thread where the marker is added.
     markerOptions.Set(mozilla::MarkerThreadId::CurrentThread());

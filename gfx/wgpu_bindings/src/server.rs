@@ -11,6 +11,10 @@ use crate::{
     QueueWriteAction, QueueWriteDataSource, RequestDeviceError, ServerMessage,
     ShaderModuleCompilationMessage, SwapChainId, TextureAction,
 };
+use crate::{
+    submit_throttle::{PresentProfilerGuard, QueueSubmitGuard, QueueSubmitPacer},
+    RemoteTextureOwnerId,
+};
 
 use futures_util::StreamExt;
 use nsstring::{nsACString, nsCString};
@@ -312,6 +316,10 @@ pub struct Global {
     /// wgpu-core APIs.
     swap_chain_configs: Mutex<HashMap<SwapChainId, TextureDescriptor<'static>>>,
 
+    /// The pacers of throttled queues. Pending submits share them, so that
+    /// they outlive the queue.
+    queue_submit_pacers: Mutex<HashMap<id::QueueId, Arc<QueueSubmitPacer>>>,
+
     /// The XPCOM task queue for polling wgpu-core devices.
     ///
     /// All polling of wgpu devices should be done by spawning async
@@ -374,14 +382,19 @@ impl Global {
     /// The background task owns `device`, so it doesn't matter if the
     /// device's id is dropped from the registry while the task is pending.
     ///
+    /// Drop `on_done` once the poll stops waiting, whether because the
+    /// submission finished or because polling failed.
+    ///
     /// Use `name` as the name of the XPCOM runnable that polls the device.
     fn poll_in_background(
         &self,
         name: &'static str,
         device: Arc<wgc::device::Device>,
         wait_for: wgc::SubmissionIndex,
+        on_done: Option<QueueSubmitGuard>,
     ) {
         moz_task::spawn_onto_blocking(name, &self.poll_queue, async move {
+            let _on_done = on_done;
             loop {
                 let poll_type = wgt::PollType::Wait {
                     submission_index: Some(wait_for),
@@ -452,7 +465,7 @@ impl Global {
         if index == 0 {
             Self::poll_now(device);
         } else {
-            self.poll_in_background(name, device.clone(), index);
+            self.poll_in_background(name, device.clone(), index, None);
         }
     }
 
@@ -472,17 +485,30 @@ impl Global {
     /// even if it then reports an error. Either way, wgpu-core has already
     /// reported any error to the device. We poll exactly when there is a
     /// submission for the GPU to complete.
+    ///
+    /// Drop `on_done` once that poll stops waiting, or right away if there is
+    /// no submission to wait for.
     fn queue_submit_and_poll(
         &self,
         queue_id: id::QueueId,
         command_buffer_ids: &[id::CommandBufferId],
+        on_done: Option<QueueSubmitGuard>,
     ) -> Option<wgc::SubmissionIndex> {
         use wgc::resource::ParentDevice as _;
 
         let submission_index_opt = self.queue_submit(queue_id, command_buffer_ids);
         if let Some(submission_index) = submission_index_opt {
             let device = self.resolve_queue_id(queue_id).device().clone();
-            self.poll_in_background("wgpu poll for queue submission", device, submission_index);
+            let on_done = on_done.map(|mut guard| {
+                guard.submitted(submission_index);
+                guard
+            });
+            self.poll_in_background(
+                "wgpu poll for queue submission",
+                device,
+                submission_index,
+                on_done,
+            );
         }
         submission_index_opt
     }
@@ -517,6 +543,14 @@ impl Global {
         }
 
         result
+    }
+
+    fn queue_submit_pacer(&self, queue_id: id::QueueId) -> Option<Arc<QueueSubmitPacer>> {
+        self.queue_submit_pacers
+            .lock()
+            .unwrap()
+            .get(&queue_id)
+            .cloned()
     }
 }
 
@@ -600,6 +634,7 @@ pub extern "C" fn wgpu_server_new(owner: WebGPUParentPtr) -> *mut Global {
         owner,
         global,
         swap_chain_configs: Mutex::new(HashMap::new()),
+        queue_submit_pacers: Mutex::new(HashMap::new()),
         poll_queue,
     };
     Box::into_raw(Box::new(global))
@@ -1948,6 +1983,7 @@ extern "C" {
         texture_ids_length: usize,
         external_texture_source_ids: *const crate::ExternalTextureSourceId,
         external_texture_source_ids_length: usize,
+        sent_at: u64,
     );
     fn wgpu_parent_create_swap_chain(
         parent: WebGPUParentPtr,
@@ -1968,6 +2004,8 @@ extern "C" {
         command_buffer_id: id::CommandBufferId,
         remote_texture_id: crate::RemoteTextureId,
         remote_texture_owner_id: crate::RemoteTextureOwnerId,
+        // See `wgpu_raw_profiler_time`.
+        sent_at: u64,
     );
     fn wgpu_parent_swap_chain_drop(
         parent: WebGPUParentPtr,
@@ -3133,6 +3171,13 @@ unsafe fn process_message(
                     set_uncaptured_error_handler(global, device_id);
                     set_device_lost_handler(global, device_id);
                     wgpu_parent_post_request_device(global.owner, device_id);
+                    if let Some(pacer) = QueueSubmitPacer::new(global.owner, queue_id) {
+                        global
+                            .queue_submit_pacers
+                            .lock()
+                            .unwrap()
+                            .insert(queue_id, Arc::new(pacer));
+                    }
                     // Not the limits we were asked for: wgpu-core adjusts them
                     // per <https://www.w3.org/TR/webgpu/#a-new-device>.
                     global.device_limits(device_id)
@@ -3199,6 +3244,7 @@ unsafe fn process_message(
             command_buffer_ids,
             texture_ids,
             external_texture_source_ids,
+            sent_at,
         ) => wgpu_parent_queue_submit(
             global.owner,
             queue_id,
@@ -3208,6 +3254,7 @@ unsafe fn process_message(
             texture_ids.len(),
             external_texture_source_ids.as_ptr(),
             external_texture_source_ids.len(),
+            sent_at,
         ),
         Message::QueueOnSubmittedWorkDone {
             device_id,
@@ -3322,6 +3369,7 @@ unsafe fn process_message(
             command_buffer_id,
             remote_texture_id,
             remote_texture_owner_id,
+            sent_at,
         } => {
             wgpu_parent_swap_chain_present(
                 global.owner,
@@ -3330,6 +3378,7 @@ unsafe fn process_message(
                 command_buffer_id,
                 remote_texture_id,
                 remote_texture_owner_id,
+                sent_at,
             );
         }
         Message::SwapChainDrop {
@@ -3371,6 +3420,7 @@ unsafe fn process_message(
             global.device_remove(id);
         }
         Message::DropQueue(id) => {
+            global.queue_submit_pacers.lock().unwrap().remove(&id);
             global.queue_remove(id);
         }
         Message::DropBuffer(id) => {
@@ -3488,7 +3538,7 @@ pub extern "C" fn wgpu_server_submit_copy_texture_to_buffer(
         &CommandBufferDescriptor { label: None },
         command_buffer_id,
     );
-    global.queue_submit_and_poll(queue_id, &[command_buffer_id]);
+    global.queue_submit_and_poll(queue_id, &[command_buffer_id], None);
 
     global.command_encoder_remove(command_encoder_id);
     global.command_buffer_remove(command_buffer_id);
@@ -3598,15 +3648,29 @@ fn enqueue_signal_semaphores_destruction(
     }));
 }
 
+/// `canvases` must only contain canvases with a live swap chain on `queue_id`,
+/// which bounds the pacer's state. `sent_at` is when the content process sent
+/// the submit; see `wgpu_raw_profiler_time`.
 #[no_mangle]
 pub unsafe extern "C" fn wgpu_server_queue_submit(
     global: &Global,
     queue_id: id::QueueId,
     command_buffer_ids: FfiSlice<'_, id::CommandBufferId>,
     signal_semaphores: FfiSlice<'_, VkSemaphoreHandle>,
+    canvases: FfiSlice<'_, RemoteTextureOwnerId>,
+    sent_at: u64,
 ) -> u64 {
-    let submission_index_opt =
-        global.queue_submit_and_poll(queue_id, unsafe { command_buffer_ids.as_slice() });
+    let on_done = QueueSubmitGuard::new(
+        queue_id,
+        global.queue_submit_pacer(queue_id),
+        unsafe { canvases.as_slice() },
+        sent_at,
+    );
+    let submission_index_opt = global.queue_submit_and_poll(
+        queue_id,
+        unsafe { command_buffer_ids.as_slice() },
+        Some(on_done),
+    );
 
     #[cfg(target_os = "linux")]
     {
@@ -3623,6 +3687,68 @@ pub unsafe extern "C" fn wgpu_server_queue_submit(
 
     // NOTE: `0` means "no index to follow up with".
     submission_index_opt.unwrap_or(0)
+}
+
+/// Account for a submit from the content process that the GPU process dropped
+/// instead of passing it to `wgpu_server_queue_submit`.
+#[no_mangle]
+pub unsafe extern "C" fn wgpu_server_queue_submit_skipped(
+    global: &Global,
+    queue_id: id::QueueId,
+    canvases: FfiSlice<'_, RemoteTextureOwnerId>,
+    sent_at: u64,
+) {
+    drop(QueueSubmitGuard::new(
+        queue_id,
+        global.queue_submit_pacer(queue_id),
+        unsafe { canvases.as_slice() },
+        sent_at,
+    ));
+}
+
+/// Count a present of `canvas` as a frame in flight. `present_guard`, if any, is
+/// dropped once the frame's last submit is done.
+#[no_mangle]
+pub extern "C" fn wgpu_server_queue_submit_pacer_present(
+    global: &Global,
+    queue_id: id::QueueId,
+    canvas: RemoteTextureOwnerId,
+    present_guard: Option<Box<PresentProfilerGuard>>,
+) {
+    match global.queue_submit_pacer(queue_id) {
+        Some(pacer) => pacer.on_present(canvas, present_guard),
+        None => {
+            if let Some(guard) = present_guard {
+                drop_after_submitted_work(global, queue_id, guard);
+            }
+        }
+    }
+}
+
+/// Drop `guard` once the GPU has finished all work submitted to `queue_id` so
+/// far. On unthrottled queues, which have no pacer to know a frame's last
+/// submit, this is the closest stand-in.
+fn drop_after_submitted_work(
+    global: &Global,
+    queue_id: id::QueueId,
+    guard: Box<PresentProfilerGuard>,
+) {
+    use wgc::resource::ParentDevice as _;
+
+    let index = global.queue_on_submitted_work_done(queue_id, Box::new(move || drop(guard)));
+    let device = global.resolve_queue_id(queue_id).device().clone();
+    global.poll_for_callback("wgpu poll for present", &device, index);
+}
+
+#[no_mangle]
+pub extern "C" fn wgpu_server_queue_submit_pacer_canvas_dropped(
+    global: &Global,
+    queue_id: id::QueueId,
+    canvas: RemoteTextureOwnerId,
+) {
+    if let Some(pacer) = global.queue_submit_pacer(queue_id) {
+        pacer.on_canvas_dropped(canvas);
+    }
 }
 
 #[repr(C)]

@@ -3493,6 +3493,26 @@ static void MaybeWriteRawStartTimeValue(SpliceableJSONWriter& aWriter,
 #endif
 }
 
+// The front-end aligns processes by the start times they derive from this, so
+// it must be precise.
+static double MillisecondsSinceUnixEpoch() {
+#ifdef XP_WIN
+  // PR_Now() is calibrated against the coarse system time separately in each
+  // process, which can misalign processes by milliseconds.
+  FILETIME ft;
+  ::GetSystemTimePreciseAsFileTime(&ft);
+  ULARGE_INTEGER hundredsOfNsSince1601;
+  hundredsOfNsSince1601.LowPart = ft.dwLowDateTime;
+  hundredsOfNsSince1601.HighPart = ft.dwHighDateTime;
+  constexpr uint64_t kUnixEpochIn100NsSince1601 = 116444736000000000ULL;
+  return static_cast<double>(hundredsOfNsSince1601.QuadPart -
+                             kUnixEpochIn100NsSince1601) /
+         10000.0;
+#else
+  return static_cast<double>(PR_Now()) / 1000.0;
+#endif
+}
+
 static void StreamMetaJSCustomObject(
     PSLockRef aLock, SpliceableJSONWriter& aWriter, bool aIsShuttingDown,
     const PreRecordedMetaInformation& aPreRecordedMetaInformation) {
@@ -3508,7 +3528,7 @@ static void StreamMetaJSCustomObject(
   // relative to this startTime.
   TimeStamp startTime = CorePS::ProcessStartTime();
   TimeStamp now = TimeStamp::Now();
-  double millisecondsSinceUnixEpoch = static_cast<double>(PR_Now()) / 1000.0;
+  double millisecondsSinceUnixEpoch = MillisecondsSinceUnixEpoch();
   double millisecondsSinceStartTime = (now - startTime).ToMilliseconds();
   double millisecondsBetweenUnixEpochAndStartTime =
       millisecondsSinceUnixEpoch - millisecondsSinceStartTime;

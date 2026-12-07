@@ -35,6 +35,17 @@ impl ProfilerTime {
         }
     }
 
+    /// The raw `mozilla::TimeStamp` value. All processes on a machine share the
+    /// clock, so another process can turn it back into the same time with
+    /// `from_raw`.
+    pub fn to_raw(&self) -> u64 {
+        self.0.mValue
+    }
+
+    pub fn from_raw(raw: u64) -> ProfilerTime {
+        ProfilerTime(mozilla::TimeStamp { mValue: raw })
+    }
+
     pub fn add_microseconds(self, microseconds: f64) -> Self {
         let mut dest = MaybeUninit::<mozilla::TimeStamp>::uninit();
         unsafe {

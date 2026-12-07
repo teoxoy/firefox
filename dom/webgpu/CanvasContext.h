@@ -95,7 +95,7 @@ class CanvasContext final : public nsICanvasRenderingContextInternal,
 
   void GetConfiguration(dom::Nullable<dom::GPUCanvasConfiguration>& aRv);
   RefPtr<Texture> GetCurrentTexture(ErrorResult& aRv);
-  void MaybeQueueSwapChainPresent();
+  void MaybeQueueSwapChainPresent(nsTArray<RawId>& aSwapChainTextures);
   Maybe<layers::SurfaceDescriptor> SwapChainPresent();
   void ForceNewFrame();
   void InvalidateCanvasContent();

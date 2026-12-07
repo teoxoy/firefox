@@ -31,10 +31,10 @@ CommandBuffer::CommandBuffer(
 
 CommandBuffer::~CommandBuffer() = default;
 
-RawId CommandBuffer::Commit() {
+RawId CommandBuffer::Commit(nsTArray<RawId>& aSwapChainTextures) {
   for (const auto& presentationContext : mPresentationContexts) {
     if (presentationContext) {
-      presentationContext->MaybeQueueSwapChainPresent();
+      presentationContext->MaybeQueueSwapChainPresent(aSwapChainTextures);
     }
   }
   return GetId();

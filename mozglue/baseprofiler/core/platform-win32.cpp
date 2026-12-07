@@ -36,10 +36,10 @@ namespace baseprofiler {
 static int64_t MicrosecondsSince1970() {
   int64_t prt;
   FILETIME ft;
-  SYSTEMTIME st;
 
-  GetSystemTime(&st);
-  SystemTimeToFileTime(&st, &ft);
+  // The front-end aligns processes by the start times derived from this, and
+  // GetSystemTime() only has millisecond resolution and timer-tick accuracy.
+  GetSystemTimePreciseAsFileTime(&ft);
   static_assert(sizeof(ft) == sizeof(prt), "Expect FILETIME to be 64 bits");
   memcpy(&prt, &ft, sizeof(prt));
   const int64_t epochBias = 116444736000000000LL;

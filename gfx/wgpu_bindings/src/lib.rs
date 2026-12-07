@@ -19,6 +19,7 @@ pub mod client;
 pub mod command;
 pub mod error;
 pub mod server;
+pub mod submit_throttle;
 pub mod telemetry;
 
 use std::marker::PhantomData;
@@ -224,7 +225,7 @@ struct ExternalTextureDescriptorFromSource<'a> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[repr(transparent)]
 pub struct SurfaceFormat(i8);
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct RemoteTextureOwnerId(u64);
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -290,6 +291,8 @@ pub(crate) enum Message<'a> {
         Cow<'a, [id::CommandBufferId]>,
         Cow<'a, [id::TextureId]>,
         Cow<'a, [crate::ExternalTextureSourceId]>,
+        /// When the content process sent this; see `wgpu_raw_profiler_time`.
+        u64,
     ),
     QueueOnSubmittedWorkDone {
         device_id: id::DeviceId,
@@ -310,6 +313,8 @@ pub(crate) enum Message<'a> {
         command_buffer_id: id::CommandBufferId,
         remote_texture_id: RemoteTextureId,
         remote_texture_owner_id: RemoteTextureOwnerId,
+        /// When the content process sent this; see `wgpu_raw_profiler_time`.
+        sent_at: u64,
     },
     SwapChainDrop {
         remote_texture_owner_id: RemoteTextureOwnerId,

@@ -34,8 +34,12 @@
 //! You can also give explicit [`MarkerOptions`] value like these:
 //!
 //! ```
-//! // With both timing and stack fields:
-//! MarkerOptions { timing: MarkerTiming::instant_now(), stack: MarkerStack::Full }
+//! // With all fields:
+//! MarkerOptions {
+//!     timing: MarkerTiming::instant_now(),
+//!     stack: MarkerStack::Full,
+//!     thread_id: MarkerThreadId::current_thread(),
+//! }
 //! // Or with some fields as default:
 //! MarkerOptions { timing: MarkerTiming::instant_now(), ..Default::default() }
 //! ```
@@ -143,7 +147,7 @@ pub type CowString = Cow<'static, str>;
 /// Marker API to add a new simple marker without any payload.
 /// Please see the module documentation on how to add a marker with this API.
 pub fn add_untyped_marker(name: &str, category: ProfilingCategoryPair, mut options: MarkerOptions) {
-    if !crate::profiler_state::current_thread_is_being_profiled_for_markers() {
+    if !crate::profiler_state::thread_is_being_profiled_for_markers(options.thread_id) {
         // Nothing to do.
         return;
     }
@@ -155,6 +159,7 @@ pub fn add_untyped_marker(name: &str, category: ProfilingCategoryPair, mut optio
             category.to_cpp_enum_value(),
             options.timing.0.as_mut_ptr(),
             options.stack,
+            options.thread_id.to_ffi(),
         )
     }
 }
@@ -167,7 +172,7 @@ pub fn add_text_marker(
     mut options: MarkerOptions,
     text: &str,
 ) {
-    if !crate::profiler_state::current_thread_is_being_profiled_for_markers() {
+    if !crate::profiler_state::thread_is_being_profiled_for_markers(options.thread_id) {
         // Nothing to do.
         return;
     }
@@ -179,6 +184,7 @@ pub fn add_text_marker(
             category.to_cpp_enum_value(),
             options.timing.0.as_mut_ptr(),
             options.stack,
+            options.thread_id.to_ffi(),
             text.as_ptr() as *const c_char,
             text.len(),
         )
@@ -309,7 +315,7 @@ pub fn add_marker<T>(
 ) where
     T: ProfilerMarker + 'static,
 {
-    if !crate::profiler_state::current_thread_is_being_profiled_for_markers() {
+    if !crate::profiler_state::thread_is_being_profiled_for_markers(options.thread_id) {
         // Nothing to do.
         return;
     }
@@ -335,6 +341,7 @@ pub fn add_marker<T>(
             category.to_cpp_enum_value(),
             options.timing.0.as_mut_ptr(),
             options.stack,
+            options.thread_id.to_ffi(),
             marker_tag,
             encoded_payload.as_ptr(),
             encoded_payload.len(),

@@ -13,6 +13,8 @@
 #include "ipc/WebGPUChild.h"
 #include "mozilla/Casting.h"
 #include "mozilla/ErrorResult.h"
+#include "mozilla/Maybe.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/dom/BufferSourceBinding.h"
 #include "mozilla/dom/HTMLCanvasElement.h"
 #include "mozilla/dom/HTMLImageElement.h"
@@ -24,6 +26,7 @@
 #include "mozilla/dom/WebGLTexelConversions.h"
 #include "mozilla/dom/WebGLTypes.h"
 #include "mozilla/dom/WebGPUBinding.h"
+#include "mozilla/ipc/CrossProcessSemaphore.h"
 #include "mozilla/ipc/SharedMemoryHandle.h"
 #include "mozilla/ipc/SharedMemoryMapping.h"
 #include "nsLayoutUtils.h"
@@ -35,9 +38,31 @@ GPU_IMPL_JS_WRAP(Queue)
 
 Queue::Queue(Device* const aParent, RawId aId)
     : ObjectBase(aParent->GetChild(), aId, ffi::wgpu_client_drop_queue),
-      ChildOf(aParent) {}
+      ChildOf(aParent),
+      mSubmitWaiter(aParent->GetChild()->TakeQueueSubmitWaiter(aId)) {}
 
 Queue::~Queue() = default;
+
+Queue::SubmitAllowance Queue::WaitUntilSubmitAllowed() {
+  if (!mSubmitWaiter.mHeader) {
+    return {};
+  }
+  const uint64_t seq = ++mSubmitWaiter.mSentSubmits;
+  ffi::WGPUQueueSubmitWaitCallbacks callbacks = {
+      [](void* aQueue, uint32_t aTimeoutMs) {
+        return static_cast<Queue*>(aQueue)->mSubmitWaiter.mWakeup->Wait(
+            Some(TimeDuration::FromMilliseconds(aTimeoutMs)));
+      },
+      [](void* aQueue) {
+        WebGPUChild* child = static_cast<Queue*>(aQueue)->GetChild();
+        // Once the actor is destroyed, IsChannelOpen() would go through a
+        // toplevel actor that may already be freed.
+        return child->CanSend() && child->IsChannelOpen();
+      },
+      this};
+  return {seq, ffi::wgpu_client_queue_submit_wait(mSubmitWaiter.mHeader, seq,
+                                                  callbacks)};
+}
 
 struct ExternalTextureWorkDoneHandler : dom::PromiseNativeHandler {
   NS_DECL_ISUPPORTS
@@ -71,10 +96,12 @@ NS_IMPL_ISUPPORTS0(ExternalTextureWorkDoneHandler)
 
 void Queue::Submit(
     const dom::Sequence<OwningNonNull<CommandBuffer>>& aCommandBuffers) {
+  const uint64_t profilerStart = ffi::wgpu_raw_profiler_time();
   nsTArray<RawId> list(aCommandBuffers.Length());
+  nsTArray<RawId> swapChainTextures;
   nsTArray<RefPtr<ExternalTexture>> externalTextures;
   for (uint32_t i = 0; i < aCommandBuffers.Length(); ++i) {
-    auto idMaybe = aCommandBuffers[i]->Commit();
+    auto idMaybe = aCommandBuffers[i]->Commit(swapChainTextures);
 
     // Generate a validation error if any external texture used by any command
     // buffer is expired. Technically this is a Device timeline step, but since
@@ -104,7 +131,12 @@ void Queue::Submit(
     externalTextureSourceIds.AppendElement(externalTexture->Source()->GetId());
   }
 
-  GetChild()->QueueSubmit(GetId(), list, externalTextureSourceIds);
+  const SubmitAllowance allowance = WaitUntilSubmitAllowed();
+  ffi::wgpu_client_queue_submit(
+      GetClient(), GetId(), {list.Elements(), list.Length()},
+      {swapChainTextures.Elements(), swapChainTextures.Length()},
+      {externalTextureSourceIds.Elements(), externalTextureSourceIds.Length()});
+  GetChild()->FlushQueuedMessages("QueueSubmit");
 
   if (!externalTextures.IsEmpty()) {
     for (const auto& externalTexture : externalTextures) {
@@ -125,6 +157,10 @@ void Queue::Submit(
 
     mNextExternalTextureSubmissionIndex++;
   }
+
+  ffi::wgpu_client_profile_queue_submit(mSubmitWaiter.mHeader, GetId(),
+                                        allowance.mSeq, allowance.mWait,
+                                        profilerStart);
 }
 
 already_AddRefed<dom::Promise> Queue::OnSubmittedWorkDone(ErrorResult& aRv) {

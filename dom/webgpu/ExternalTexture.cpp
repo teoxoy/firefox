@@ -368,7 +368,7 @@ ExternalTextureSourceClient::Create(
   // We use a separate IPDL message than Messages() so that IPDL can handle the
   // SurfaceDescriptor (de)serialization for us. We must therefore flush any
   // queued messages first so that they are processed in the correct order.
-  child->FlushQueuedMessages();
+  child->FlushQueuedMessages("CreateExternalTextureSource");
   child->SendCreateExternalTextureSource(
       aDevice->GetId(), aDevice->GetQueue()->GetId(), sourceId, sourceDesc);
 

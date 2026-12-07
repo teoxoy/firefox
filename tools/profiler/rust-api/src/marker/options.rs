@@ -8,6 +8,7 @@
 use crate::gecko_bindings::{bindings, structs::mozilla};
 use crate::ProfilerTime;
 use std::mem::MaybeUninit;
+use std::num::NonZeroU64;
 
 /// Marker option that contains marker timing information.
 /// This class encapsulates the logic for correctly storing a marker based on its
@@ -121,6 +122,23 @@ impl Default for MarkerStack {
     }
 }
 
+/// Marker option that contains the thread the marker belongs to. Unspecified by
+/// default, which means the thread that adds the marker.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MarkerThreadId(pub(crate) Option<NonZeroU64>);
+
+impl MarkerThreadId {
+    pub fn current_thread() -> MarkerThreadId {
+        MarkerThreadId(NonZeroU64::new(unsafe {
+            bindings::gecko_profiler_current_thread_id()
+        }))
+    }
+
+    pub(crate) fn to_ffi(self) -> u64 {
+        self.0.map_or(0, NonZeroU64::get)
+    }
+}
+
 /// This class combines each of the possible marker options above.
 /// Use Default::default() for the options that you don't want to provide or the
 /// options you want to leave as default. Example usage:
@@ -135,6 +153,7 @@ impl Default for MarkerStack {
 pub struct MarkerOptions {
     pub timing: MarkerTiming,
     pub stack: MarkerStack,
+    pub thread_id: MarkerThreadId,
 }
 
 impl MarkerOptions {
@@ -163,6 +182,7 @@ impl MarkerOptions {
         MarkerOptions {
             timing,
             stack: self.stack,
+            thread_id: self.thread_id,
         }
     }
 }

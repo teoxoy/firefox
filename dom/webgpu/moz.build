@@ -66,6 +66,7 @@ IPDL_SOURCES += [
 
 EXPORTS.mozilla.webgpu += [
     "ipc/MappedRangeGuard.h",
+    "ipc/QueueSubmitWaiter.h",
     "ipc/WebGPUChild.h",
     "ipc/WebGPUParent.h",
     "ipc/WebGPUTypes.h",
