@@ -5,6 +5,7 @@
 #include "SharedTextureD3D11.h"
 
 #include <d3d11.h>
+#include <d3d12.h>
 
 #include "mozilla/gfx/DeviceManagerDx.h"
 #include "mozilla/gfx/Logging.h"
@@ -124,16 +125,37 @@ SharedTextureD3D11::~SharedTextureD3D11() {
 }
 
 void* SharedTextureD3D11::GetSharedTextureHandle() {
-  RefPtr<ID3D11Device> device;
-  mTexture->GetDevice(getter_AddRefs(device));
-  auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
-  MOZ_ASSERT(fencesHolderMap);
-
-  // XXX deliver fences to wgpu
-  auto fences = fencesHolderMap->TakeAllFencesAndForget(mFencesHolderId);
-  layers::FenceD3D11::WaitD3D11Fences(fences, device);
-
   return mSharedHandle->GetHandle();
+}
+
+bool SharedTextureD3D11::WaitForPreviousUses(WebGPUParent* aParent,
+                                             RawId aQueueId) {
+  auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
+  if (!fencesHolderMap) {
+    return false;
+  }
+
+  for (const auto& fence :
+       fencesHolderMap->TakeAllFencesAndForget(mFencesHolderId)) {
+    auto* fenceD3D11 = fence ? fence->AsFenceD3D11() : nullptr;
+    if (!fenceD3D11 || !fenceD3D11->mHandle) {
+      return false;
+    }
+    if (!ffi::wgpu_server_device_wait_fence_from_shared_handle(
+            aParent->GetContext(), aQueueId, fenceD3D11->mHandle->GetHandle(),
+            fenceD3D11->GetFenceValue())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ID3D12Resource* SharedTextureD3D11::GetD3D12Resource() const {
+  return mD3D12Resource;
+}
+
+void SharedTextureD3D11::SetD3D12Resource(ID3D12Resource* aResource) {
+  mD3D12Resource = aResource;
 }
 
 Maybe<layers::SurfaceDescriptor> SharedTextureD3D11::ToSurfaceDescriptor() {

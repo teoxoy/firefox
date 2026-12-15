@@ -87,8 +87,8 @@ extern void wgpu_server_ensure_shared_texture_for_readback(
 }
 
 #ifdef XP_WIN
-extern void* wgpu_server_get_shared_texture_handle(WGPUWebGPUParentPtr aParent,
-                                                   WGPUTextureId aId) {
+static SharedTextureD3D11* GetSharedTextureD3D11(WGPUWebGPUParentPtr aParent,
+                                                 WGPUTextureId aId) {
   auto* parent = static_cast<WebGPUParent*>(aParent);
 
   auto texture = parent->GetSharedTexture(aId);
@@ -102,6 +102,15 @@ extern void* wgpu_server_get_shared_texture_handle(WGPUWebGPUParentPtr aParent,
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     return nullptr;
   }
+  return textureD3D11;
+}
+
+extern void* wgpu_server_get_shared_texture_handle(WGPUWebGPUParentPtr aParent,
+                                                   WGPUTextureId aId) {
+  auto* textureD3D11 = GetSharedTextureD3D11(aParent, aId);
+  if (!textureD3D11) {
+    return nullptr;
+  }
   void* sharedHandle = textureD3D11->GetSharedTextureHandle();
   if (!sharedHandle) {
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
@@ -110,6 +119,19 @@ extern void* wgpu_server_get_shared_texture_handle(WGPUWebGPUParentPtr aParent,
   }
 
   return sharedHandle;
+}
+
+extern void* wgpu_server_get_shared_texture_d3d12_resource(
+    WGPUWebGPUParentPtr aParent, WGPUTextureId aId) {
+  auto* textureD3D11 = GetSharedTextureD3D11(aParent, aId);
+  return textureD3D11 ? textureD3D11->GetD3D12Resource() : nullptr;
+}
+
+extern void wgpu_server_set_shared_texture_d3d12_resource(
+    WGPUWebGPUParentPtr aParent, WGPUTextureId aId, void* aResource) {
+  if (auto* textureD3D11 = GetSharedTextureD3D11(aParent, aId)) {
+    textureD3D11->SetD3D12Resource(static_cast<ID3D12Resource*>(aResource));
+  }
 }
 #endif
 
@@ -1551,8 +1573,20 @@ bool WebGPUParent::EnsureSharedTextureForSwapChain(
     std::shared_ptr<SharedTexture> texture =
         data->mRecycledSharedTextures.front();
     // Check if the texture is recyclable.
-    if (texture->mWidth == aWidth && texture->mHeight == aHeight &&
-        texture->mFormat.tag == aFormat.tag && texture->mUsage == aUsage) {
+    bool reusable = texture->mWidth == aWidth && texture->mHeight == aHeight &&
+                    texture->mFormat.tag == aFormat.tag &&
+                    texture->mUsage == aUsage;
+#if defined(XP_WIN)
+    if (reusable) {
+      if (auto* textureD3D11 = texture->AsSharedTextureD3D11()) {
+        reusable = textureD3D11->WaitForPreviousUses(this, data->mQueueId);
+        if (!reusable) {
+          gfxCriticalNoteOnce << "Failed to wait for a recycled texture";
+        }
+      }
+    }
+#endif
+    if (reusable) {
       texture->SetOwnerId(ownerId);
       data->mRecycledSharedTextures.pop_front();
       mSharedTextures.emplace(aTextureId, texture);

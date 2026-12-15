@@ -1930,6 +1930,19 @@ extern "C" {
         parent: WebGPUParentPtr,
         id: id::TextureId,
     ) -> *mut core::ffi::c_void;
+    /// Returns a borrowed `ID3D12Resource`, or null if none was set.
+    #[cfg(target_os = "windows")]
+    fn wgpu_server_get_shared_texture_d3d12_resource(
+        parent: WebGPUParentPtr,
+        id: id::TextureId,
+    ) -> *mut core::ffi::c_void;
+    /// Keeps a reference to the `ID3D12Resource` `resource`.
+    #[cfg(target_os = "windows")]
+    fn wgpu_server_set_shared_texture_d3d12_resource(
+        parent: WebGPUParentPtr,
+        id: id::TextureId,
+        resource: *mut core::ffi::c_void,
+    );
     #[cfg(target_os = "linux")]
     fn wgpu_server_get_dma_buf_info(parent: WebGPUParentPtr, id: id::TextureId) -> DMABufInfo;
     #[cfg(target_os = "linux")]
@@ -2138,11 +2151,20 @@ impl Global {
         handle: *mut core::ffi::c_void,
         guard: ScopeGuard<(), F>,
     ) -> Option<ScopeGuard<(), F>> {
-        assert!(desc.dimension == wgt::TextureDimension::D2);
-        assert!(desc.sample_count == 1);
-        assert!(desc.size.depth_or_array_layers == 1);
-        assert!(desc.mip_level_count == 1);
+        let Some(resource) = self.open_d3d11_shared_handle(device_id, handle) else {
+            return Some(guard);
+        };
+        self.create_texture_from_d3d12_resource(device_id, texture_id, desc, resource, guard)
+    }
 
+    /// Open the D3D texture shared handle `handle` on `device_id`'s D3D12
+    /// device. Opening can block until other devices are done with the texture.
+    #[cfg(target_os = "windows")]
+    fn open_d3d11_shared_handle(
+        &self,
+        device_id: id::DeviceId,
+        handle: *mut core::ffi::c_void,
+    ) -> Option<Direct3D12::ID3D12Resource> {
         let device = self.resolve_device_id(device_id);
         let dx12_device = unsafe { device.as_hal::<wgc::api::Dx12>() }
             .expect("D3D12 backend device on windows")
@@ -2156,12 +2178,61 @@ impl Global {
             unsafe {
                 gfx_critical_note(msg.as_ptr());
             }
-            return Some(guard);
+            return None;
         }
+        resource
+    }
+
+    /// The swap-chain shared texture `texture_id` as a D3D12 resource. A
+    /// recycled texture is only opened the first time it is used.
+    #[cfg(target_os = "windows")]
+    fn shared_texture_d3d12_resource(
+        &self,
+        device_id: id::DeviceId,
+        texture_id: id::TextureId,
+    ) -> Option<Direct3D12::ID3D12Resource> {
+        use windows::core::Interface as _;
+
+        let cached =
+            unsafe { wgpu_server_get_shared_texture_d3d12_resource(self.owner, texture_id) };
+        if let Some(resource) = unsafe { Direct3D12::ID3D12Resource::from_raw_borrowed(&cached) } {
+            return Some(resource.clone());
+        }
+
+        let handle = unsafe { wgpu_server_get_shared_texture_handle(self.owner, texture_id) };
+        if handle.is_null() {
+            let msg = c"Failed to get shared texture handle";
+            unsafe {
+                gfx_critical_note(msg.as_ptr());
+            }
+            return None;
+        }
+        let resource = self.open_d3d11_shared_handle(device_id, handle)?;
+        unsafe {
+            wgpu_server_set_shared_texture_d3d12_resource(self.owner, texture_id, resource.as_raw())
+        };
+        Some(resource)
+    }
+
+    /// Create `texture_id` from the D3D12 resource `resource`, with the same
+    /// outcomes as `create_texture_with_imported_d3d11_resource`.
+    #[cfg(target_os = "windows")]
+    fn create_texture_from_d3d12_resource<'a, F: FnOnce(()) + 'a>(
+        &self,
+        device_id: id::DeviceId,
+        texture_id: id::TextureId,
+        desc: &TextureDescriptor,
+        resource: Direct3D12::ID3D12Resource,
+        guard: ScopeGuard<(), F>,
+    ) -> Option<ScopeGuard<(), F>> {
+        assert!(desc.dimension == wgt::TextureDimension::D2);
+        assert!(desc.sample_count == 1);
+        assert!(desc.size.depth_or_array_layers == 1);
+        assert!(desc.mip_level_count == 1);
 
         let hal_texture = unsafe {
             <wgh::api::Dx12 as wgh::Api>::Device::texture_from_raw(
-                resource.unwrap(),
+                resource,
                 desc.format,
                 wgt::TextureDimension::D2,
                 desc.size,
@@ -2501,18 +2572,10 @@ impl Global {
 
         #[cfg(target_os = "windows")]
         {
-            let handle = unsafe { wgpu_server_get_shared_texture_handle(self.owner, texture_id) };
-            if handle.is_null() {
-                let msg = c"Failed to get shared texture handle";
-                unsafe {
-                    gfx_critical_note(msg.as_ptr());
-                }
+            let Some(resource) = self.shared_texture_d3d12_resource(device_id, texture_id) else {
                 return Some(guard);
-            }
-
-            self.create_texture_with_imported_d3d11_resource(
-                device_id, texture_id, &desc, handle, guard,
-            )
+            };
+            self.create_texture_from_d3d12_resource(device_id, texture_id, &desc, resource, guard)
         }
 
         #[cfg(target_os = "linux")]

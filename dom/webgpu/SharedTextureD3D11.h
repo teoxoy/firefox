@@ -9,6 +9,7 @@
 #include "mozilla/webgpu/SharedTexture.h"
 
 struct ID3D11Texture2D;
+struct ID3D12Resource;
 
 namespace mozilla {
 
@@ -38,6 +39,13 @@ class SharedTextureD3D11 final : public SharedTexture {
 
   void* GetSharedTextureHandle();
 
+  // Makes aQueueId wait, on the GPU, until the compositor and earlier frames
+  // are done with the texture, before it is reused.
+  bool WaitForPreviousUses(WebGPUParent* aParent, RawId aQueueId);
+
+  ID3D12Resource* GetD3D12Resource() const;
+  void SetD3D12Resource(ID3D12Resource* aResource);
+
   Maybe<layers::SurfaceDescriptor> ToSurfaceDescriptor() override;
 
   FrontBufferSnapshot GetSnapshot() override;
@@ -49,6 +57,9 @@ class SharedTextureD3D11 final : public SharedTexture {
   const RefPtr<gfx::FileHandleWrapper> mSharedHandle;
   const layers::CompositeProcessFencesHolderId mFencesHolderId;
   const RefPtr<layers::FenceD3D11> mWriteFence;
+  // mTexture as opened by wgpu's D3D12 device. Kept so that a recycled texture
+  // is opened only once, since opening it can block.
+  RefPtr<ID3D12Resource> mD3D12Resource;
 };
 
 }  // namespace webgpu
