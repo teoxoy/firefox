@@ -15,9 +15,9 @@
 #include "mozilla/webgpu/Device.h"
 #include "mozilla/webgpu/Instance.h"
 #include "mozilla/webgpu/PWebGPUChild.h"
-#include "mozilla/webgpu/QueueSubmitWaiter.h"
 #include "mozilla/webgpu/SupportedFeatures.h"
 #include "mozilla/webgpu/SupportedLimits.h"
+#include "mozilla/webgpu/ThrottleWaiter.h"
 #include "mozilla/webgpu/ffi/wgpu.h"
 
 namespace mozilla {
@@ -105,9 +105,12 @@ class WebGPUChild final : public PWebGPUChild {
 
   ffi::WGPUClient* GetClient() const { return mClient.get(); }
 
+  // aContentStart is when the frame started, from wgpu_raw_profiler_time, and
+  // aWait is from the WaitForThrottle() that started it.
   void SwapChainPresent(RawId aTextureId,
                         const layers::RemoteTextureId& aRemoteTextureId,
-                        const layers::RemoteTextureOwnerId& aOwnerId);
+                        const layers::RemoteTextureOwnerId& aOwnerId,
+                        uint64_t aContentStart, ffi::WGPUThrottleWait aWait);
 
   void RegisterDevice(Device* const aDevice);
   void UnregisterDevice(RawId aDeviceId);
@@ -117,6 +120,9 @@ class WebGPUChild final : public PWebGPUChild {
   bool IsChannelOpen() { return GetIPCChannel()->CanSend(); }
 
   static void JsWarning(nsIGlobalObject* aGlobal, const nsACString& aMessage);
+
+  // Names this actor pair in profiler rows.
+  ffi::WGPUProfilerActor ProfilerActor();
 
   // aReason says why the messages are sent, for the profiler.
   void SendSerializedMessages(uint32_t aNrOfMessages,
@@ -166,7 +172,10 @@ class WebGPUChild final : public PWebGPUChild {
   std::unordered_map<ffi::WGPUQueueId, std::deque<RefPtr<dom::Promise>>>
       mPendingOnSubmittedWorkDonePromises;
   // Held until the queue's `Queue` object is created.
-  std::unordered_map<RawId, QueueSubmitWaiter> mPendingQueueSubmitWaiters;
+  std::unordered_map<RawId, ThrottleWaiter> mPendingQueueSubmitWaiters;
+  // Keyed by the ids of live swap chains, with empty waiters until their
+  // throttle arrives, and held until their CanvasContext takes them.
+  std::unordered_map<uint64_t, ThrottleWaiter> mPendingFrameWaiters;
 
   void ClearActorState();
 
@@ -176,7 +185,24 @@ class WebGPUChild final : public PWebGPUChild {
       RawId aQueueId, MutableSharedMemoryHandle&& aHeader,
       CrossProcessSemaphoreHandle&& aWakeup);
 
-  QueueSubmitWaiter TakeQueueSubmitWaiter(RawId aQueueId);
+  ipc::IPCResult RecvSetFrameThrottle(
+      const layers::RemoteTextureOwnerId& aOwnerId,
+      MutableSharedMemoryHandle&& aHeader,
+      CrossProcessSemaphoreHandle&& aWakeup);
+
+  ThrottleWaiter TakeQueueSubmitWaiter(RawId aQueueId);
+
+  // A swap chain's CanvasContext expects its frame throttle once it creates
+  // the swap chain, takes it once it has arrived (an empty waiter until then),
+  // and forgets it once it drops the swap chain.
+  void ExpectFrameWaiter(const layers::RemoteTextureOwnerId& aOwnerId);
+  ThrottleWaiter TakeFrameWaiter(const layers::RemoteTextureOwnerId& aOwnerId);
+  void ForgetFrameWaiter(const layers::RemoteTextureOwnerId& aOwnerId);
+
+  // Blocks until aWaiter allows the submit or frame aSeq, or until the GPU
+  // process is unreachable. Returns at once if aWaiter is empty.
+  ffi::WGPUThrottleWait WaitForThrottle(const ThrottleWaiter& aWaiter,
+                                        uint64_t aSeq);
 
   size_t QueueDataBuffer(ipc::ByteBuf&& bb);
   size_t QueueShmemHandle(ipc::MutableSharedMemoryHandle&& handle);

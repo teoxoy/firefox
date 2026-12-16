@@ -6,9 +6,7 @@
 
 #include <memory>
 
-#include "Device.h"
 #include "LayerUserData.h"
-#include "Queue.h"
 #include "Utility.h"
 #include "gfxUtils.h"
 #include "ipc/WebGPUChild.h"
@@ -173,6 +171,7 @@ void CanvasContext::Configure(const dom::GPUCanvasConfiguration& aConfig,
 
   mCurrentTexture->mTargetContext = this;
   mChild = aConfig.mDevice->GetChild();
+  mChild->ExpectFrameWaiter(*mRemoteTextureOwnerId);
   if (mCanvasElement) {
     mWaitingCanvasRendererInitialized = true;
   }
@@ -194,6 +193,12 @@ void CanvasContext::Unconfigure() {
     ffi::wgpu_client_swap_chain_drop(
         mChild->GetClient(), mRemoteTextureOwnerId->mId, txn_type, txn_id);
   }
+  if (mChild && mRemoteTextureOwnerId) {
+    mChild->ForgetFrameWaiter(*mRemoteTextureOwnerId);
+  }
+  mFrameWaiter = ThrottleWaiter();
+  mPresentedFrames = 0;
+  mFrameStart = Nothing();
   mRemoteTextureOwnerId = Nothing();
   mFwdTransactionTracker = nullptr;
   mChild = nullptr;
@@ -235,6 +240,10 @@ RefPtr<Texture> CanvasContext::GetCurrentTexture(ErrorResult& aRv) {
   MOZ_ASSERT(mConfiguration);
   MOZ_ASSERT(mRemoteTextureOwnerId.isSome());
 
+  if (!mFrameStart) {
+    StartFrame();
+  }
+
   if (mNewTextureRequested) {
     mNewTextureRequested = false;
 
@@ -243,6 +252,18 @@ RefPtr<Texture> CanvasContext::GetCurrentTexture(ErrorResult& aRv) {
     mCurrentTexture->mTargetContext = this;
   }
   return mCurrentTexture;
+}
+
+void CanvasContext::StartFrame() {
+  const uint64_t contentStart = ffi::wgpu_raw_profiler_time();
+  if (!mFrameWaiter.mHeader) {
+    mFrameWaiter = mChild->TakeFrameWaiter(*mRemoteTextureOwnerId);
+  }
+  // Only presented frames count, and those are already sent, so the GPU
+  // process can finish them while this blocks.
+  mFrameStart =
+      Some(FrameStart{contentStart, mChild->WaitForThrottle(
+                                        mFrameWaiter, mPresentedFrames + 1)});
 }
 
 void CanvasContext::MaybeQueueSwapChainPresent(
@@ -285,19 +306,20 @@ Maybe<layers::SurfaceDescriptor> CanvasContext::SwapChainPresent() {
     }
   }
 
+  // A frame presented without a getCurrentTexture() starts here.
+  const FrameStart frameStart =
+      mFrameStart.take().valueOr(FrameStart{profilerStart, {}});
   mLastRemoteTextureId = Some(layers::RemoteTextureId::GetNext());
   mChild->SwapChainPresent(mCurrentTexture->GetId(), *mLastRemoteTextureId,
-                           *mRemoteTextureOwnerId);
+                           *mRemoteTextureOwnerId, frameStart.mContentStart,
+                           frameStart.mWait);
+  ++mPresentedFrames;
   if (mUseSharedTextureInSwapChain) {
     mCurrentTexture->Destroy();
     mNewTextureRequested = true;
   }
 
   mChild->FlushQueuedMessages("SwapChainPresent");
-  // mConfiguration is set whenever mRemoteTextureOwnerId is.
-  ffi::wgpu_client_profile_present(
-      mRemoteTextureOwnerId->mId, mLastRemoteTextureId->mId,
-      mConfiguration->mDevice->GetQueue()->GetId(), profilerStart);
 
   return Some(layers::SurfaceDescriptorRemoteTexture(*mLastRemoteTextureId,
                                                      *mRemoteTextureOwnerId));

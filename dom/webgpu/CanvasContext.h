@@ -7,7 +7,9 @@
 
 #include "ObjectModel.h"
 #include "mozilla/layers/LayersTypes.h"
+#include "mozilla/webgpu/ThrottleWaiter.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
+#include "mozilla/webgpu/ffi/wgpu.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "nsICanvasRenderingContextInternal.h"
 #include "nsWrapperCache.h"
@@ -101,6 +103,9 @@ class CanvasContext final : public nsICanvasRenderingContextInternal,
   void InvalidateCanvasContent();
 
  private:
+  // Waits until the swap chain's frame throttle allows another frame.
+  void StartFrame();
+
   gfx::IntSize mCanvasSize;
   std::unique_ptr<dom::GPUCanvasConfiguration> mConfiguration;
   bool mPendingSwapChainPresent = false;
@@ -115,6 +120,18 @@ class CanvasContext final : public nsICanvasRenderingContextInternal,
   RefPtr<layers::FwdTransactionTracker> mFwdTransactionTracker;
   bool mUseSharedTextureInSwapChain = false;
   bool mNewTextureRequested = false;
+
+  // The swap chain's frame throttle, and how many frames it has presented.
+  ThrottleWaiter mFrameWaiter;
+  uint64_t mPresentedFrames = 0;
+  // For the next present's profiler markers: when the first
+  // getCurrentTexture() since the last present started the frame, from
+  // wgpu_raw_profiler_time, and what waiting for the throttle saw.
+  struct FrameStart {
+    uint64_t mContentStart;
+    ffi::WGPUThrottleWait mWait;
+  };
+  Maybe<FrameStart> mFrameStart;
 };
 
 typedef AutoTArray<WeakPtr<CanvasContext>, 1> CanvasContextArray;

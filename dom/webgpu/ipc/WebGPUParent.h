@@ -57,20 +57,18 @@ class WebGPUParent final : public PWebGPUParent, public SupportsWeakPtr {
   void QueueSubmit(RawId aQueueId, Span<const RawId> aCommandBuffers,
                    Span<const RawId> aTextureIds,
                    Span<const RawId> aExternalTextureSourceIds,
-                   uint64_t aSentAt);
+                   ffi::WGPUMessageProfilerInfo aProfilerInfo);
   void DeviceCreateSwapChain(RawId aDeviceId, RawId aQueueId,
                              const layers::RGBDescriptor& aDesc,
                              const nsTArray<RawId>& aBufferIds,
                              const layers::RemoteTextureOwnerId& aOwnerId,
                              bool aUseSharedTextureInSwapChain);
 
-  // aSentAt is when the content process sent the present; see
-  // wgpu_raw_profiler_time.
   void SwapChainPresent(RawId aTextureId, RawId aCommandEncoderId,
                         RawId aCommandBufferId,
                         const layers::RemoteTextureId& aRemoteTextureId,
                         const layers::RemoteTextureOwnerId& aOwnerId,
-                        uint64_t aSentAt);
+                        ffi::WGPUMessageProfilerInfo aProfilerInfo);
   void SwapChainDrop(const layers::RemoteTextureOwnerId& aOwnerId,
                      layers::RemoteTextureTxnType aTxnType,
                      layers::RemoteTextureTxnId aTxnId);
@@ -123,6 +121,9 @@ class WebGPUParent final : public PWebGPUParent, public SupportsWeakPtr {
                          const layers::RemoteTextureOwnerId aOwnerId);
 
   ffi::WGPUGlobal* GetContext() const { return mContext.get(); }
+
+  // Names this actor pair in profiler rows.
+  ffi::WGPUProfilerActor ProfilerActor();
 
   RefPtr<gfx::FileHandleWrapper> GetDeviceFenceHandle(const RawId aDeviceId);
 

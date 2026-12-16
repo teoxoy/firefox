@@ -12,13 +12,16 @@
 #include "PipelineLayout.h"
 #include "Sampler.h"
 #include "SupportedLimits.h"
+#include "base/process_util.h"
 #include "js/Warnings.h"  // JS::WarnUTF8
 #include "mozilla/Assertions.h"
 #include "mozilla/ProfilerMarkers.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/dom/GPUUncapturedErrorEvent.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/WebGPUBinding.h"
+#include "mozilla/gfx/CanvasManagerChild.h"
 #include "mozilla/webgpu/ComputePipeline.h"
 #include "mozilla/webgpu/InternalError.h"
 #include "mozilla/webgpu/OutOfMemoryError.h"
@@ -28,6 +31,7 @@
 #include "mozilla/webgpu/ValidationError.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
 #include "mozilla/webgpu/ffi/wgpu.h"
+#include "nsXULAppAPI.h"
 
 namespace mozilla::webgpu {
 
@@ -287,24 +291,47 @@ ipc::IPCResult WebGPUChild::RecvServerMessage(const ipc::ByteBuf& aByteBuf) {
   return IPC_OK();
 }
 
+// Returns an empty waiter if the throttle can't be set up, which leaves its
+// submits or frames unpaced.
+static ThrottleWaiter MapThrottleWaiter(
+    ipc::MutableSharedMemoryHandle&& aHeader,
+    CrossProcessSemaphoreHandle&& aWakeup) {
+  ThrottleWaiter waiter;
+  waiter.mMapping = aHeader.Map();
+  waiter.mHeader = ffi::wgpu_client_throttle_header(waiter.mMapping.Address(),
+                                                    waiter.mMapping.Size());
+  waiter.mWakeup.reset(CrossProcessSemaphore::Create(std::move(aWakeup)));
+  if (!waiter.mHeader || !waiter.mWakeup) {
+    return {};
+  }
+  waiter.mWakeup->CloseHandle();
+  return waiter;
+}
+
 ipc::IPCResult WebGPUChild::RecvSetQueueSubmitThrottle(
     RawId aQueueId, MutableSharedMemoryHandle&& aHeader,
     CrossProcessSemaphoreHandle&& aWakeup) {
-  // A throttle that can't be set up leaves the queue unthrottled.
-  QueueSubmitWaiter waiter;
-  waiter.mMapping = aHeader.Map();
-  waiter.mHeader = ffi::wgpu_client_queue_submit_throttle_header(
-      waiter.mMapping.Address(), waiter.mMapping.Size());
-  waiter.mWakeup.reset(CrossProcessSemaphore::Create(std::move(aWakeup)));
-  if (!waiter.mHeader || !waiter.mWakeup) {
-    return IPC_OK();
+  ThrottleWaiter waiter =
+      MapThrottleWaiter(std::move(aHeader), std::move(aWakeup));
+  if (waiter.mHeader) {
+    mPendingQueueSubmitWaiters.insert_or_assign(aQueueId, std::move(waiter));
   }
-  waiter.mWakeup->CloseHandle();
-  mPendingQueueSubmitWaiters.insert_or_assign(aQueueId, std::move(waiter));
   return IPC_OK();
 }
 
-QueueSubmitWaiter WebGPUChild::TakeQueueSubmitWaiter(RawId aQueueId) {
+ipc::IPCResult WebGPUChild::RecvSetFrameThrottle(
+    const layers::RemoteTextureOwnerId& aOwnerId,
+    MutableSharedMemoryHandle&& aHeader,
+    CrossProcessSemaphoreHandle&& aWakeup) {
+  // A swap chain dropped since is no longer expected.
+  auto it = mPendingFrameWaiters.find(aOwnerId.mId);
+  if (it != mPendingFrameWaiters.end()) {
+    it->second = MapThrottleWaiter(std::move(aHeader), std::move(aWakeup));
+  }
+  return IPC_OK();
+}
+
+ThrottleWaiter WebGPUChild::TakeQueueSubmitWaiter(RawId aQueueId) {
   auto it = mPendingQueueSubmitWaiters.find(aQueueId);
   if (it == mPendingQueueSubmitWaiters.end()) {
     return {};
@@ -312,6 +339,51 @@ QueueSubmitWaiter WebGPUChild::TakeQueueSubmitWaiter(RawId aQueueId) {
   auto waiter = std::move(it->second);
   mPendingQueueSubmitWaiters.erase(it);
   return waiter;
+}
+
+void WebGPUChild::ExpectFrameWaiter(
+    const layers::RemoteTextureOwnerId& aOwnerId) {
+  mPendingFrameWaiters.try_emplace(aOwnerId.mId);
+}
+
+ThrottleWaiter WebGPUChild::TakeFrameWaiter(
+    const layers::RemoteTextureOwnerId& aOwnerId) {
+  auto it = mPendingFrameWaiters.find(aOwnerId.mId);
+  if (it == mPendingFrameWaiters.end() || !it->second.mHeader) {
+    return {};
+  }
+  auto waiter = std::move(it->second);
+  mPendingFrameWaiters.erase(it);
+  return waiter;
+}
+
+void WebGPUChild::ForgetFrameWaiter(
+    const layers::RemoteTextureOwnerId& aOwnerId) {
+  mPendingFrameWaiters.erase(aOwnerId.mId);
+}
+
+ffi::WGPUThrottleWait WebGPUChild::WaitForThrottle(
+    const ThrottleWaiter& aWaiter, uint64_t aSeq) {
+  if (!aWaiter.mHeader) {
+    return {};
+  }
+  struct Context {
+    WebGPUChild* mChild;
+    CrossProcessSemaphore* mWakeup;
+  } context{this, aWaiter.mWakeup.get()};
+  ffi::WGPUThrottleWaitCallbacks callbacks = {
+      [](void* aContext, uint32_t aTimeoutMs) {
+        return static_cast<Context*>(aContext)->mWakeup->Wait(
+            Some(TimeDuration::FromMilliseconds(aTimeoutMs)));
+      },
+      [](void* aContext) {
+        WebGPUChild* child = static_cast<Context*>(aContext)->mChild;
+        // Once the actor is destroyed, IsChannelOpen() would go through a
+        // toplevel actor that may already be freed.
+        return child->CanSend() && child->IsChannelOpen();
+      },
+      &context};
+  return ffi::wgpu_client_throttle_wait(aWaiter.mHeader, aSeq, callbacks);
 }
 
 void WebGPUChild::ScheduleFlushQueuedMessages() {
@@ -356,12 +428,33 @@ void WebGPUChild::FlushQueuedMessages(const char* aReason) {
                          aReason);
 }
 
+ffi::WGPUProfilerActor WebGPUChild::ProfilerActor() {
+  auto* manager = static_cast<gfx::CanvasManagerChild*>(Manager());
+  MOZ_RELEASE_ASSERT(manager);
+  const uint32_t managerId = manager->Id();
+  MOZ_RELEASE_ASSERT(managerId);
+  // Only content creates PWebGPU actors, so IPC gives them negative ids. They
+  // are never INT64_MIN (MSG_ROUTING_NONE), so negating one can't overflow.
+  const ActorId actorId = Id();
+  MOZ_RELEASE_ASSERT(actorId < 0);
+  const base::ProcessId pid = base::GetCurrentProcId();
+  MOZ_RELEASE_ASSERT(pid > 0);
+  const GeckoChildID childId = XRE_GetChildID();
+  MOZ_RELEASE_ASSERT(childId >= 0);
+  return {static_cast<uint32_t>(pid), static_cast<uint32_t>(childId), managerId,
+          static_cast<uint64_t>(-actorId)};
+}
+
 void WebGPUChild::SendSerializedMessages(uint32_t aNrOfMessages,
                                          ipc::ByteBuf aSerializedMessages,
                                          const char* aReason) {
-  AUTO_PROFILER_MARKER_FMT(
-      ffi::wgpu_profiler_row_name(ffi::WGPUProfilerRow_SendMessages),
-      GRAPHICS_WebGPU, {}, "messages: {}, reason: {}", aNrOfMessages, aReason);
+  nsAutoCString markerName;
+  if (profiler_thread_is_being_profiled_for_markers()) {
+    ffi::wgpu_profiler_row_name(ProfilerActor(),
+                                ffi::WGPUProfilerRow_SendMessages, &markerName);
+  }
+  AUTO_PROFILER_MARKER_FMT(markerName.get(), GRAPHICS_WebGPU, {},
+                           "messages: {}, reason: {}", aNrOfMessages, aReason);
 
   bool sent =
       SendMessages(aNrOfMessages, std::move(aSerializedMessages),
@@ -453,7 +546,8 @@ void WebGPUChild::HandleDeviceLost(RawId aDeviceId,
 
 void WebGPUChild::SwapChainPresent(
     RawId aTextureId, const layers::RemoteTextureId& aRemoteTextureId,
-    const layers::RemoteTextureOwnerId& aOwnerId) {
+    const layers::RemoteTextureOwnerId& aOwnerId, uint64_t aContentStart,
+    ffi::WGPUThrottleWait aWait) {
   // The parent side needs to create a command encoder which will be submitted
   // and dropped right away so we create and release an encoder ID here.
   RawId commandEncoderId =
@@ -461,7 +555,7 @@ void WebGPUChild::SwapChainPresent(
   RawId commandBufferId = ffi::wgpu_client_make_command_buffer_id(GetClient());
   ffi::wgpu_client_swap_chain_present(GetClient(), aTextureId, commandEncoderId,
                                       commandBufferId, aRemoteTextureId.mId,
-                                      aOwnerId.mId);
+                                      aOwnerId.mId, aContentStart, aWait);
   ffi::wgpu_client_free_command_encoder_id(GetClient(), commandEncoderId);
   ffi::wgpu_client_free_command_buffer_id(GetClient(), commandBufferId);
 }
@@ -718,6 +812,7 @@ void WebGPUChild::ClearActorState() {
   }
 
   mPendingQueueSubmitWaiters.clear();
+  mPendingFrameWaiters.clear();
 }
 
 }  // namespace mozilla::webgpu

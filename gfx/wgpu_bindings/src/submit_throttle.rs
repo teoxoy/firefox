@@ -2,16 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-//! How the GPU process paces `GPUQueue.submit()` calls.
+//! How the GPU process paces `GPUQueue.submit()` calls and canvas frames.
 //!
-//! For each throttled queue, the GPU process shares a
-//! [`QueueSubmitThrottleHeader`] with the content process, and a semaphore with
-//! which it wakes the content process when the header changes. The content
-//! process blocks in `submit()` until the header allows the submit it is about
-//! to send. Submits are numbered from 1 in the order the content process sends
-//! them.
+//! Each paced queue and canvas has a [`Pacer`], which shares a
+//! [`ThrottleHeader`] with the content process, and a semaphore with which it
+//! wakes the content process when the header changes. The content process
+//! blocks in `submit()`, or in the `getCurrentTexture()` that starts a frame,
+//! until the header allows the submit or frame. Submits and frames are
+//! numbered from 1 in the order the content process sends them; a frame is
+//! sent when it is presented.
 
-use crate::server::WebGPUParentPtr;
+use crate::server::{Global, WebGPUParentPtr};
 use crate::{RemoteTextureId, RemoteTextureOwnerId};
 
 use gecko_profiler::schema::{Format, Location};
@@ -19,11 +20,12 @@ use gecko_profiler::{
     gecko_profiler_category, JSONWriter, MarkerOptions, MarkerSchema, MarkerThreadId, MarkerTiming,
     ProfilerMarker, ProfilerTime,
 };
+use nsstring::nsACString;
 use serde::{Deserialize, Serialize};
 use wgpu_core_remote_types::id;
 
 use std::collections::HashMap;
-use std::ffi::c_char;
+
 use std::fmt::{self, Write as _};
 use std::num::NonZeroU32;
 use std::os::raw::c_void;
@@ -31,64 +33,44 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// What keeps the content process from sending another submit on a queue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueueSubmitThrottleReason {
-    SubmitsInFlight,
-    FramesInFlight,
-}
-
-impl fmt::Display for QueueSubmitThrottleReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            QueueSubmitThrottleReason::SubmitsInFlight => "submits in flight limit",
-            QueueSubmitThrottleReason::FramesInFlight => "frames in flight limit",
-        })
-    }
-}
-
 /// Content may write anything here, so the GPU process only ever reads
 /// `waiting_for_seq`, to decide whether to signal.
-pub struct QueueSubmitThrottleHeader {
-    /// Written by the GPU process: the last submit the content process may send.
+pub struct ThrottleHeader {
+    /// Written by the GPU process: the last submit or frame the content
+    /// process may send.
     allowed_seq: AtomicU64,
-    /// Written by the content process: the submit it is blocked on, or 0.
+    /// Written by the content process: the submit or frame it is blocked on,
+    /// or 0.
     waiting_for_seq: AtomicU64,
-    /// Written by the GPU process before it allows any submit: its in-flight
-    /// submit limit, or 0, so that both processes name submit rows alike.
-    max_in_flight_submits: AtomicU64,
-    /// Written by the GPU process for the content process's profiler markers:
-    /// how many submits it has received, and how many of those are done.
+    /// Written by the GPU process for profiler markers: how many submits or
+    /// frames it has received, and how many of those are done.
     received: AtomicU64,
     finished: AtomicU64,
 }
 
 #[no_mangle]
-pub extern "C" fn wgpu_queue_submit_throttle_header_size() -> usize {
-    std::mem::size_of::<QueueSubmitThrottleHeader>()
+pub extern "C" fn wgpu_throttle_header_size() -> usize {
+    std::mem::size_of::<ThrottleHeader>()
 }
 
 /// The header in the `len` bytes of shared memory at `data`, as received by
 /// the content process, or null if they can't hold one.
 #[no_mangle]
-pub extern "C" fn wgpu_client_queue_submit_throttle_header(
+pub extern "C" fn wgpu_client_throttle_header(
     data: *const c_void,
     len: usize,
-) -> *const QueueSubmitThrottleHeader {
-    let header = data.cast::<QueueSubmitThrottleHeader>();
-    if header.is_null()
-        || !header.is_aligned()
-        || len < std::mem::size_of::<QueueSubmitThrottleHeader>()
-    {
+) -> *const ThrottleHeader {
+    let header = data.cast::<ThrottleHeader>();
+    if header.is_null() || !header.is_aligned() || len < std::mem::size_of::<ThrottleHeader>() {
         return std::ptr::null();
     }
     header
 }
 
-/// How `wgpu_client_queue_submit_wait` reaches the queue's semaphore and IPC
+/// How `wgpu_client_throttle_wait` reaches the throttle's semaphore and IPC
 /// channel, which C++ owns.
 #[repr(C)]
-pub struct QueueSubmitWaitCallbacks {
+pub struct ThrottleWaitCallbacks {
     /// Waits up to `timeout_ms` for the semaphore. Returns false on a timeout
     /// or an error.
     pub wait: unsafe extern "C" fn(user_data: *mut c_void, timeout_ms: u32) -> bool,
@@ -99,104 +81,92 @@ pub struct QueueSubmitWaitCallbacks {
 
 const WAIT_SLICE_MS: u32 = 100;
 
-/// What `wgpu_client_queue_submit_wait` saw, for the profiler.
+/// What `wgpu_client_throttle_wait` saw, for the profiler.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct QueueSubmitWait {
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct ThrottleWait {
     pub throttled: bool,
-    /// When the submit reached the throttle: earlier submits that the GPU
-    /// process hadn't received yet.
+    /// When the wait started: earlier submits or frames that the GPU process
+    /// hadn't received yet.
     pub in_delivery: u64,
-    /// When the submit reached the throttle: submits that the GPU process had
+    /// When the wait started: submits or frames that the GPU process had
     /// received but not finished.
     pub in_flight: u64,
 }
 
-/// Blocks until the GPU process allows the content process to send submit
-/// `seq`, or until it is unreachable.
+/// Blocks until the GPU process allows the content process to send submit or
+/// frame `seq`, or until it is unreachable.
 #[no_mangle]
-pub unsafe extern "C" fn wgpu_client_queue_submit_wait(
-    header: &QueueSubmitThrottleHeader,
+pub unsafe extern "C" fn wgpu_client_throttle_wait(
+    header: &ThrottleHeader,
     seq: u64,
-    callbacks: QueueSubmitWaitCallbacks,
-) -> QueueSubmitWait {
+    callbacks: ThrottleWaitCallbacks,
+) -> ThrottleWait {
     let received = header.received.load(SeqCst);
     let finished = header.finished.load(SeqCst);
-    let mut wait = QueueSubmitWait {
-        throttled: false,
+    let mut wait = ThrottleWait {
         in_delivery: seq.saturating_sub(1).saturating_sub(received),
         in_flight: received.saturating_sub(finished),
+        ..Default::default()
     };
     let allowed = || seq <= header.allowed_seq.load(SeqCst);
-    if allowed() {
-        return wait;
-    }
-    // Publish what we wait for before re-checking, so that the GPU process
-    // either sees it and signals, or raised the allowance before the re-check.
-    header.waiting_for_seq.store(seq, SeqCst);
-    while !allowed() && unsafe { (callbacks.can_send)(callbacks.user_data) } {
-        let slice_start = Instant::now();
-        if !unsafe { (callbacks.wait)(callbacks.user_data, WAIT_SLICE_MS) } {
-            // A broken semaphore fails at once; sleep out the slice instead of
-            // spinning.
-            let slice = Duration::from_millis(WAIT_SLICE_MS.into());
-            std::thread::sleep(slice.saturating_sub(slice_start.elapsed()));
+    if !allowed() {
+        // Publish what we wait for before re-checking, so that the GPU process
+        // either sees it and signals, or raised the allowance before the
+        // re-check.
+        header.waiting_for_seq.store(seq, SeqCst);
+        while !allowed() && unsafe { (callbacks.can_send)(callbacks.user_data) } {
+            let slice_start = Instant::now();
+            if !unsafe { (callbacks.wait)(callbacks.user_data, WAIT_SLICE_MS) } {
+                // A broken semaphore fails at once; sleep out the slice instead
+                // of spinning.
+                let slice = Duration::from_millis(WAIT_SLICE_MS.into());
+                std::thread::sleep(slice.saturating_sub(slice_start.elapsed()));
+            }
         }
+        header.waiting_for_seq.store(0, SeqCst);
+        // A wait that ended because the GPU process is gone wasn't throttling.
+        wait.throttled = allowed();
     }
-    header.waiting_for_seq.store(0, SeqCst);
-    // A wait that ended because the GPU process is gone wasn't throttling.
-    wait.throttled = allowed();
     wait
 }
 
-/// Profiles a `GPUQueue.submit()` call on `queue_id` that started at `start`
-/// (see `wgpu_raw_profiler_time`) and has sent its submit. `header` is null and
-/// `seq` is 0 if the queue isn't throttled.
-#[no_mangle]
-pub extern "C" fn wgpu_client_profile_queue_submit(
-    header: Option<&QueueSubmitThrottleHeader>,
-    queue_id: id::QueueId,
-    seq: u64,
-    wait: QueueSubmitWait,
-    start: u64,
-) {
-    if start == 0 || !gecko_profiler::current_thread_is_being_profiled_for_markers() {
-        return;
-    }
-    let mut text = String::new();
-    if seq != 0 {
-        let _ = write!(
-            text,
-            "submit #{seq}, {} in delivery, {} in flight",
-            wait.in_delivery, wait.in_flight
-        );
-    }
-    let throttled = wait.throttled;
-    if throttled {
-        text.push_str(", throttled");
-    }
-    let max_in_flight = header.map_or(0, |header| header.max_in_flight_submits.load(SeqCst));
-    gecko_profiler::add_marker(
-        &submit_profiler_name(queue_id, seq, max_in_flight, Phase::Content),
-        gecko_profiler_category!(Graphics, WebGPU),
-        MarkerOptions {
-            timing: MarkerTiming::interval_until_now_from(ProfilerTime::from_raw(start)),
-            ..Default::default()
-        },
-        QueueSubmitMarker { text, throttled },
-    );
+/// What the GPU process gets with a submit or present for its profiler
+/// markers. The times are raw profiler times, see `wgpu_raw_profiler_time`,
+/// and all of it comes from the content process, so it is checked before use.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct MessageProfilerInfo {
+    /// When the content process started the `GPUQueue.submit()` call, or the
+    /// frame it presents.
+    pub content_start: u64,
+    /// When the content process queued the message for sending.
+    pub sent_at: u64,
+    pub wait: ThrottleWait,
 }
 
-/// Shown in yellow when the submit was throttled.
+impl MessageProfilerInfo {
+    /// For a message that the content process is sending now.
+    pub(crate) fn sent_now(content_start: u64, wait: ThrottleWait) -> MessageProfilerInfo {
+        MessageProfilerInfo {
+            content_start,
+            sent_at: wgpu_raw_profiler_time(),
+            wait,
+        }
+    }
+}
+
+/// A bar of a submit's or present's row, colored by its `Phase`.
 #[derive(Serialize, Deserialize, Debug)]
-struct QueueSubmitMarker {
+struct PhaseMarker {
     text: String,
+    phase: Phase,
     throttled: bool,
 }
 
-impl ProfilerMarker for QueueSubmitMarker {
+impl ProfilerMarker for PhaseMarker {
     fn marker_type_name() -> &'static str {
-        "WebGPUQueueSubmit"
+        "WebGPUPhase"
     }
 
     fn marker_type_display() -> MarkerSchema {
@@ -204,7 +174,8 @@ impl ProfilerMarker for QueueSubmitMarker {
         // tooltip is titled with the row name.
         let mut schema = MarkerSchema::new(&[Location::MarkerChart, Location::MarkerTable]);
         schema.set_chart_label("{marker.data.text}");
-        schema.set_table_label("{marker.name} - {marker.data.text}");
+        schema.set_table_label("{marker.name} - {marker.data.phase}: {marker.data.text}");
+        schema.add_key_label_format("phase", "Phase", Format::String);
         schema.add_key_label_format("text", "Details", Format::String);
         schema.set_color_field("color");
         schema
@@ -212,62 +183,314 @@ impl ProfilerMarker for QueueSubmitMarker {
 
     fn stream_json_marker_data(&self, json_writer: &mut JSONWriter) {
         json_writer.string_property("text", &self.text);
-        if self.throttled {
-            json_writer.string_property("color", "yellow");
+        json_writer.string_property("phase", &self.phase.to_string());
+        json_writer.string_property("color", self.phase.color(self.throttled));
+    }
+}
+
+fn add_phase_marker(
+    name: &str,
+    phase: Phase,
+    throttled: bool,
+    timing: MarkerTiming,
+    thread_id: MarkerThreadId,
+    text: String,
+) {
+    gecko_profiler::add_marker(
+        name,
+        gecko_profiler_category!(Graphics, WebGPU),
+        MarkerOptions {
+            timing,
+            thread_id,
+            ..Default::default()
+        },
+        PhaseMarker {
+            text,
+            phase,
+            throttled,
+        },
+    );
+}
+
+/// Validates `info`, which comes from the content process, against `start`,
+/// when the GPU process started the submit or present. Returns when the
+/// content and delivery phases began, each `None` if it can't be shown.
+fn content_and_delivery_starts(
+    info: MessageProfilerInfo,
+    start: u64,
+) -> (Option<u64>, Option<u64>) {
+    if info.sent_at == 0 || info.sent_at > start {
+        return (None, None);
+    }
+    let content_start = (info.content_start != 0 && info.content_start <= info.sent_at)
+        .then_some(info.content_start);
+    (content_start, Some(info.sent_at))
+}
+
+/// The most profiler rows that a queue's submits or a canvas's presents use.
+/// Content controls the times slots are chosen by, so it could otherwise add a
+/// row per submit.
+const MAX_PROFILER_SLOTS: usize = 64;
+
+/// The profiler rows of a queue's submits or a canvas's presents. Each one
+/// takes the lowest row that was free before its first bar starts, so its bars
+/// never overlap another's, light workloads keep to the first row, and heavy
+/// ones step down in order.
+#[derive(Default)]
+struct ProfilerSlots {
+    /// For each slot, `None` while it's in use, or when it became free.
+    free_since: Vec<Option<u64>>,
+}
+
+type SharedProfilerSlots = Arc<Mutex<ProfilerSlots>>;
+
+/// A slot taken from a `ProfilerSlots`, freed by `free`.
+struct ProfilerSlot {
+    slots: SharedProfilerSlots,
+    slot: u32,
+}
+
+impl ProfilerSlot {
+    /// Takes the lowest slot of `slots` that was free at `first_bar_start`, a
+    /// raw profiler time.
+    fn claim(slots: SharedProfilerSlots, first_bar_start: u64) -> ProfilerSlot {
+        let slot = {
+            let free_since = &mut slots.lock().unwrap().free_since;
+            match free_since
+                .iter()
+                .position(|since| since.is_some_and(|since| since <= first_bar_start))
+            {
+                Some(slot) => {
+                    free_since[slot] = None;
+                    slot
+                }
+                None if free_since.len() < MAX_PROFILER_SLOTS => {
+                    free_since.push(None);
+                    free_since.len() - 1
+                }
+                // Share the last slot; its rows may then split.
+                None => MAX_PROFILER_SLOTS - 1,
+            }
+        };
+        ProfilerSlot {
+            slots,
+            slot: slot as u32,
+        }
+    }
+
+    /// Frees the slot as of `end`, when its last bar ended.
+    fn free(self, end: &ProfilerTime) {
+        if let Some(since) = self
+            .slots
+            .lock()
+            .unwrap()
+            .free_since
+            .get_mut(self.slot as usize)
+        {
+            *since = Some(end.to_raw());
         }
     }
 }
 
-/// The WebGPU profiler rows, in the order the marker chart shows them. C++
-/// records some of them, with names from `wgpu_profiler_row_name`.
+/// When the first bar of a submit or present that the GPU process started at
+/// `start` begins.
+fn first_bar_start(info: MessageProfilerInfo, start: &ProfilerTime) -> u64 {
+    let start = start.to_raw();
+    match content_and_delivery_starts(info, start) {
+        (Some(content_start), _) => content_start,
+        (None, Some(sent_at)) => sent_at,
+        (None, None) => start,
+    }
+}
+
+/// The profiler row of a submit or present: its content, delivery and
+/// execution bars, recorded once it ends.
+struct PhaseRow {
+    info: MessageProfilerInfo,
+    /// Whether the thread was being profiled when the GPU process started it.
+    profiled: bool,
+    /// `None` if not profiled, or if its queue or canvas is gone.
+    slot: Option<ProfilerSlot>,
+    start: ProfilerTime,
+    /// The starting thread, since it may end on another one.
+    thread: MarkerThreadId,
+}
+
+impl PhaseRow {
+    /// Starts the row of a submit or present that the content process sent
+    /// with `info`, in one of `slots` if profiling.
+    fn new(slots: Option<SharedProfilerSlots>, info: MessageProfilerInfo) -> PhaseRow {
+        let start = ProfilerTime::now();
+        let profiled = gecko_profiler::current_thread_is_being_profiled_for_markers();
+        let slot = slots
+            .filter(|_| profiled)
+            .map(|slots| ProfilerSlot::claim(slots, first_bar_start(info, &start)));
+        PhaseRow {
+            info,
+            profiled,
+            slot,
+            start,
+            thread: MarkerThreadId::current_thread(),
+        }
+    }
+
+    fn slot(&self) -> Option<u32> {
+        self.slot.as_ref().map(|slot| slot.slot)
+    }
+
+    fn is_profiled(&self) -> bool {
+        self.profiled && gecko_profiler::thread_is_being_profiled_for_markers(self.thread)
+    }
+
+    /// Records the bars on the row `name`, with execution ending at `end`.
+    /// `label` names the submit or present, `paced` is whether its queue or
+    /// canvas is paced, and `outcome` ends the execution bar's text.
+    fn add_markers(&self, name: &str, label: &str, paced: bool, outcome: &str, end: &ProfilerTime) {
+        let info = self.info;
+        if let (content_start, Some(sent_at)) =
+            content_and_delivery_starts(info, self.start.to_raw())
+        {
+            if let Some(content_start) = content_start {
+                let wait = info.wait;
+                let mut text = label.to_string();
+                if paced {
+                    let _ = write!(
+                        text,
+                        ", {} in delivery, {} in flight",
+                        wait.in_delivery, wait.in_flight
+                    );
+                }
+                if wait.throttled {
+                    text.push_str(", throttled");
+                }
+                add_phase_marker(
+                    name,
+                    Phase::Content,
+                    wait.throttled,
+                    MarkerTiming::interval(
+                        ProfilerTime::from_raw(content_start),
+                        ProfilerTime::from_raw(sent_at),
+                    ),
+                    self.thread,
+                    text,
+                );
+            }
+            add_phase_marker(
+                name,
+                Phase::Delivery,
+                false,
+                MarkerTiming::interval(ProfilerTime::from_raw(sent_at), self.start.clone()),
+                self.thread,
+                label.to_string(),
+            );
+        }
+        add_phase_marker(
+            name,
+            Phase::Execution,
+            false,
+            MarkerTiming::interval(self.start.clone(), end.clone()),
+            self.thread,
+            format!("{label}, {outcome}"),
+        );
+    }
+
+    /// Frees the slot as of `end`, when the row's last bar ended.
+    fn free(&mut self, end: &ProfilerTime) {
+        if let Some(slot) = self.slot.take() {
+            slot.free(end);
+        }
+    }
+}
+
+/// A `PWebGPU` actor pair, which both of its processes can name. Queue and
+/// canvas ids repeat between actors, which share the GPU process's threads, so
+/// rows are named by actor first.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProfilerActor {
+    /// The content process's pid, which the profiler shows for its tracks.
+    pub pid: u32,
+    /// The content process's `GeckoChildID`, unlike pids never reused.
+    pub child_id: u32,
+    /// The `PCanvasManager` id, one per content process thread.
+    pub manager_id: u32,
+    /// The actor's negated `IProtocol::Id()`, which is always negative since
+    /// only content creates `PWebGPU` actors.
+    pub actor_id: u64,
+}
+
+/// The ids that grow with time come first, zero-padded since the marker chart
+/// sorts rows as text, so that actors sort roughly in creation order. The pid
+/// comes last since it doesn't grow, and the other ids are already unique.
+impl fmt::Display for ProfilerActor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:03}.{:02}.{:02} p{}",
+            self.child_id, self.manager_id, self.actor_id, self.pid
+        )
+    }
+}
+
+/// The WebGPU profiler rows of an actor, in the order the marker chart shows
+/// them. C++ records some of them, with names from `wgpu_profiler_row_name`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub enum ProfilerRow {
     SendMessages,
     RecvMessages,
-    /// Followed by the queue, the in-flight slot and a `Phase`.
+    /// Followed by the queue and the `ProfilerSlot`.
     Submit,
     SubmitsInFlight,
-    /// Followed by the canvas and a `Phase`.
+    SubmitLimitReached,
+    /// Followed by the canvas and the `ProfilerSlot`.
     Present,
     FramesInFlight,
-    SubmitLimitReached,
+    FrameLimitReached,
 }
 
 impl ProfilerRow {
-    /// NUL-terminated for C++. The marker chart sorts rows by name, and
-    /// circled digits sort after letters and in order.
-    fn name_with_nul(self) -> &'static str {
+    /// The marker chart sorts rows by name, and circled digits sort in order.
+    fn label(self) -> &'static str {
         match self {
-            ProfilerRow::SendMessages => "WebGPU: ① SendMessages\0",
-            ProfilerRow::RecvMessages => "WebGPU: ② RecvMessages\0",
-            ProfilerRow::Submit => "WebGPU: ③ Submit\0",
-            ProfilerRow::SubmitsInFlight => "WebGPU: ④ Submits in flight\0",
-            ProfilerRow::Present => "WebGPU: ⑤ Present\0",
-            ProfilerRow::FramesInFlight => "WebGPU: ⑥ Frames in flight\0",
-            ProfilerRow::SubmitLimitReached => "WebGPU: ⑦ Submit limit reached\0",
+            ProfilerRow::SendMessages => "① SendMessages",
+            ProfilerRow::RecvMessages => "② RecvMessages",
+            ProfilerRow::Submit => "③ Submit",
+            ProfilerRow::SubmitsInFlight => "④ Submits in flight",
+            ProfilerRow::SubmitLimitReached => "⑤ Submit limit reached",
+            ProfilerRow::Present => "⑥ Present",
+            ProfilerRow::FramesInFlight => "⑦ Frames in flight",
+            ProfilerRow::FrameLimitReached => "⑧ Frame limit reached",
         }
     }
 }
 
-impl fmt::Display for ProfilerRow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name_with_nul().trim_end_matches('\0'))
-    }
+/// `row` of `actor`. The actor comes first, so that each actor's rows sort
+/// together.
+fn profiler_row_name(actor: ProfilerActor, row: ProfilerRow) -> String {
+    format!("WebGPU: {actor} {}", row.label())
 }
 
+/// Writes the name of `actor`'s `row` to `name`.
 #[no_mangle]
-pub extern "C" fn wgpu_profiler_row_name(row: ProfilerRow) -> *const c_char {
-    row.name_with_nul().as_ptr().cast()
+pub extern "C" fn wgpu_profiler_row_name(
+    actor: ProfilerActor,
+    row: ProfilerRow,
+    name: &mut nsACString,
+) {
+    name.assign(&profiler_row_name(actor, row));
 }
 
-/// Which part of a submit or present a row shows.
-#[derive(Clone, Copy)]
+/// Which part of a submit or present a bar shows.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum Phase {
-    /// The content process's part: the whole `GPUQueue.submit()` call,
-    /// including any throttling, or sending a present.
+    /// The content process's part, until it queues the message for sending:
+    /// the `GPUQueue.submit()` call, including any throttling, or the frame
+    /// from the `getCurrentTexture()` that started it, including any
+    /// throttling, to presenting it.
     Content,
-    /// From the content process sending it until the GPU process starts it.
+    /// From the content process queuing it, through the IPC send, until the
+    /// GPU process starts it.
     Delivery,
     /// From the GPU process starting it until the GPU finishes a submit, or
     /// until a present's frame is ready for the compositor: once the GPU has
@@ -276,8 +499,18 @@ enum Phase {
     Execution,
 }
 
-/// Sorts in phase order, so each submit's or present's rows are adjacent and in
-/// order.
+impl Phase {
+    /// A graph color name for the marker chart.
+    fn color(self, throttled: bool) -> &'static str {
+        match self {
+            Phase::Content if throttled => "yellow",
+            Phase::Content => "teal",
+            Phase::Delivery => "grey",
+            Phase::Execution => "blue",
+        }
+    }
+}
+
 impl fmt::Display for Phase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -298,31 +531,27 @@ impl fmt::Display for QueueLabel {
     }
 }
 
-fn queue_profiler_name(row: ProfilerRow, queue_id: id::QueueId) -> String {
-    format!("{row} ({})", QueueLabel(queue_id))
+fn queue_profiler_name(actor: ProfilerActor, row: ProfilerRow, queue_id: id::QueueId) -> String {
+    format!(
+        "{} ({})",
+        profiler_row_name(actor, row),
+        QueueLabel(queue_id)
+    )
 }
 
-/// The `ProfilerRow::Submit` row of submit `seq`, or 0 if it has no number, on
-/// `queue_id`, whose in-flight submit limit is `max_in_flight`, or 0 if none.
-fn submit_profiler_name(
-    queue_id: id::QueueId,
-    seq: u64,
-    max_in_flight: u64,
-    phase: Phase,
+fn canvas_profiler_name(
+    actor: ProfilerActor,
+    row: ProfilerRow,
+    canvas_id: RemoteTextureOwnerId,
 ) -> String {
-    let mut name = queue_profiler_name(ProfilerRow::Submit, queue_id);
-    // One row per in-flight slot, so the rows step down in submit order instead
-    // of being packed. Zero-padded since rows sort by name.
-    if seq != 0 && max_in_flight > 1 {
-        let width = (max_in_flight - 1).to_string().len();
-        let _ = write!(name, " #{:0width$}", seq % max_in_flight);
-    }
-    let _ = write!(name, " {phase}");
-    name
+    format!("{} (canvas {})", profiler_row_name(actor, row), canvas_id.0)
 }
 
-fn canvas_profiler_name(row: ProfilerRow, canvas_id: RemoteTextureOwnerId) -> String {
-    format!("{row} (canvas {})", canvas_id.0)
+/// Zero-padded since rows sort by name.
+fn push_slot(name: &mut String, slot: Option<u32>) {
+    if let Some(slot) = slot {
+        let _ = write!(name, " #{slot:02}");
+    }
 }
 
 fn add_interval_marker(name: &str, timing: MarkerTiming, thread_id: MarkerThreadId, text: &str) {
@@ -339,7 +568,7 @@ fn add_interval_marker(name: &str, timing: MarkerTiming, thread_id: MarkerThread
 }
 
 /// A raw profiler time, or 0 if the profiler isn't running. The content process
-/// attaches one to messages for `add_delivery_marker`.
+/// attaches these to messages as `MessageProfilerInfo`.
 #[no_mangle]
 pub extern "C" fn wgpu_raw_profiler_time() -> u64 {
     if gecko_profiler::is_active() {
@@ -347,141 +576,6 @@ pub extern "C" fn wgpu_raw_profiler_time() -> u64 {
     } else {
         0
     }
-}
-
-/// Profiles the time from when the content process sent a message, given by its
-/// `wgpu_raw_profiler_time`, until `end`.
-fn add_delivery_marker(
-    name: &str,
-    sent_at: u64,
-    end: ProfilerTime,
-    thread: MarkerThreadId,
-    text: &str,
-) {
-    // Content controls `sent_at`, so skip times after `end`.
-    if sent_at == 0
-        || sent_at > end.to_raw()
-        || !gecko_profiler::thread_is_being_profiled_for_markers(thread)
-    {
-        return;
-    }
-    add_interval_marker(
-        name,
-        MarkerTiming::interval(ProfilerTime::from_raw(sent_at), end),
-        thread,
-        text,
-    );
-}
-
-/// Records a present's delivery and execution rows when dropped, since only C++
-/// knows the queue. C++ owns it, from `wgpu_server_present_profiler_guard_new`
-/// until the present's frame is ready or the present fails, and then drops it
-/// with `wgpu_server_present_profiler_guard_drop`, or hands it to
-/// `wgpu_server_queue_submit_pacer_present` to drop once the frame's GPU work
-/// is done.
-pub struct PresentProfilerGuard {
-    canvas_id: RemoteTextureOwnerId,
-    remote_texture_id: u64,
-    /// See `wgpu_raw_profiler_time`.
-    sent_at: u64,
-    /// `None` if the present failed before finding its swap chain.
-    queue_id: Option<id::QueueId>,
-    start: ProfilerTime,
-    thread: MarkerThreadId,
-}
-
-/// Starts profiling a present of `remote_texture_id` on `canvas_id`, which the
-/// content process sent at `sent_at` (see `wgpu_raw_profiler_time`). Returns
-/// null if this thread isn't being profiled.
-#[no_mangle]
-pub extern "C" fn wgpu_server_present_profiler_guard_new(
-    canvas_id: RemoteTextureOwnerId,
-    remote_texture_id: RemoteTextureId,
-    sent_at: u64,
-) -> Option<Box<PresentProfilerGuard>> {
-    let thread = MarkerThreadId::current_thread();
-    if !gecko_profiler::thread_is_being_profiled_for_markers(thread) {
-        return None;
-    }
-    Some(Box::new(PresentProfilerGuard {
-        canvas_id,
-        remote_texture_id: remote_texture_id.0,
-        sent_at,
-        queue_id: None,
-        start: ProfilerTime::now(),
-        thread,
-    }))
-}
-
-fn present_profiler_name(canvas_id: RemoteTextureOwnerId, phase: Phase) -> String {
-    format!(
-        "{} {phase}",
-        canvas_profiler_name(ProfilerRow::Present, canvas_id)
-    )
-}
-
-/// `queue_id` is `None` if the GPU process didn't find the present's swap chain.
-fn present_profiler_text(remote_texture_id: u64, queue_id: Option<id::QueueId>) -> String {
-    let mut text = format!("remote texture {remote_texture_id}");
-    if let Some(queue_id) = queue_id {
-        let _ = write!(text, ", {}", QueueLabel(queue_id));
-    }
-    text
-}
-
-/// Profiles the content process's part of a present of `remote_texture_id` on
-/// `canvas_id`, which started at `start` (see `wgpu_raw_profiler_time`) and has
-/// just been sent.
-#[no_mangle]
-pub extern "C" fn wgpu_client_profile_present(
-    canvas_id: RemoteTextureOwnerId,
-    remote_texture_id: RemoteTextureId,
-    queue_id: id::QueueId,
-    start: u64,
-) {
-    if start == 0 || !gecko_profiler::current_thread_is_being_profiled_for_markers() {
-        return;
-    }
-    add_interval_marker(
-        &present_profiler_name(canvas_id, Phase::Content),
-        MarkerTiming::interval_until_now_from(ProfilerTime::from_raw(start)),
-        MarkerThreadId::default(),
-        &present_profiler_text(remote_texture_id.0, Some(queue_id)),
-    );
-}
-
-impl Drop for PresentProfilerGuard {
-    fn drop(&mut self) {
-        let text = present_profiler_text(self.remote_texture_id, self.queue_id);
-        add_delivery_marker(
-            &present_profiler_name(self.canvas_id, Phase::Delivery),
-            self.sent_at,
-            self.start.clone(),
-            self.thread,
-            &text,
-        );
-        add_interval_marker(
-            &present_profiler_name(self.canvas_id, Phase::Execution),
-            MarkerTiming::interval_until_now_from(self.start.clone()),
-            self.thread,
-            &text,
-        );
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn wgpu_server_present_profiler_guard_set_queue(
-    guard: &mut PresentProfilerGuard,
-    queue_id: id::QueueId,
-) {
-    guard.queue_id = Some(queue_id);
-}
-
-#[no_mangle]
-pub extern "C" fn wgpu_server_present_profiler_guard_drop(
-    guard: Option<Box<PresentProfilerGuard>>,
-) {
-    drop(guard);
 }
 
 /// Profiles a count over time as back-to-back interval markers on one row, each
@@ -532,311 +626,166 @@ impl Drop for CountMarkers {
 }
 
 extern "C" {
-    /// Creates the shared memory and semaphore of `queue_id`'s throttle and
-    /// sends them to the content process. Returns null on failure.
+    /// Create the shared memory and semaphore of a throttle and send them to
+    /// the content process. Return null on failure.
     fn wgpu_parent_create_queue_submit_throttle(
         parent: WebGPUParentPtr,
         queue_id: id::QueueId,
     ) -> *mut c_void;
-    fn wgpu_parent_queue_submit_throttle_header(throttle: *mut c_void) -> *const c_void;
+    fn wgpu_parent_create_frame_throttle(
+        parent: WebGPUParentPtr,
+        canvas_id: RemoteTextureOwnerId,
+    ) -> *mut c_void;
+    fn wgpu_parent_throttle_header(throttle: *mut c_void) -> *const c_void;
     /// Wakes the content process. May be called on any thread.
-    fn wgpu_parent_queue_submit_throttle_signal(throttle: *mut c_void);
-    fn wgpu_parent_queue_submit_throttle_delete(throttle: *mut c_void);
+    fn wgpu_parent_throttle_signal(throttle: *mut c_void);
+    fn wgpu_parent_throttle_delete(throttle: *mut c_void);
 }
 
 /// The GPU-process end of a throttle's shared memory and semaphore, which C++
 /// owns.
-struct QueueSubmitThrottleIpc {
+struct ThrottleIpc {
     object: *mut c_void,
     /// Valid until `object` is deleted.
-    header: *const QueueSubmitThrottleHeader,
+    header: *const ThrottleHeader,
 }
 
 // SAFETY: C++ allows signaling and deleting on any thread, and the header is
 // only accessed through atomics.
-unsafe impl Send for QueueSubmitThrottleIpc {}
-unsafe impl Sync for QueueSubmitThrottleIpc {}
+unsafe impl Send for ThrottleIpc {}
+unsafe impl Sync for ThrottleIpc {}
 
-impl QueueSubmitThrottleIpc {
-    fn header(&self) -> &QueueSubmitThrottleHeader {
+impl ThrottleIpc {
+    fn header(&self) -> &ThrottleHeader {
         unsafe { &*self.header }
     }
 
     fn signal(&self) {
-        unsafe { wgpu_parent_queue_submit_throttle_signal(self.object) }
+        unsafe { wgpu_parent_throttle_signal(self.object) }
     }
 }
 
-impl Drop for QueueSubmitThrottleIpc {
+impl Drop for ThrottleIpc {
     fn drop(&mut self) {
-        unsafe { wgpu_parent_queue_submit_throttle_delete(self.object) }
+        unsafe { wgpu_parent_throttle_delete(self.object) }
     }
 }
 
-struct Canvas {
-    /// The last submit that rendered to the canvas since it last presented.
-    last_submit: u64,
-    frames_in_flight: u32,
-    frames_in_flight_markers: CountMarkers,
+/// What a `Pacer` paces.
+#[derive(Clone, Copy)]
+enum PacerTarget {
+    Submits(id::QueueId),
+    Frames(RemoteTextureOwnerId),
 }
 
-impl Canvas {
-    fn new(canvas_id: RemoteTextureOwnerId, thread: MarkerThreadId) -> Canvas {
-        Canvas {
-            last_submit: 0,
-            frames_in_flight: 0,
-            frames_in_flight_markers: CountMarkers::new(
-                canvas_profiler_name(ProfilerRow::FramesInFlight, canvas_id),
-                "frames in flight",
-                thread,
-            ),
-        }
-    }
-}
-
-/// A canvas's presented frame, which a running submit ends.
-struct FrameEnd {
-    canvas_id: RemoteTextureOwnerId,
-    /// Ends the present's execution row, for presents of shared textures.
-    present_guard: Option<Box<PresentProfilerGuard>>,
-}
-
-/// Why and since when the content process can't send another submit.
-struct Throttle {
-    reason: QueueSubmitThrottleReason,
-    limit: Option<NonZeroU32>,
-    /// For `QueueSubmitThrottleReason::FramesInFlight`, one of the canvases at
-    /// the limit.
-    canvas: Option<RemoteTextureOwnerId>,
-    start: ProfilerTime,
-}
-
-/// The throttle as shown in the GPU process's profiler markers.
-impl fmt::Display for Throttle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.reason)?;
-        if let Some(limit) = self.limit {
-            write!(f, " ({limit})")?;
-        }
-        if let Some(canvas) = self.canvas {
-            write!(f, " on canvas {}", canvas.0)?;
-        }
-        Ok(())
-    }
-}
-
-struct QueueSubmitPacerState {
-    max_frames_in_flight_per_canvas: Option<NonZeroU32>,
+struct PacerState {
     received: u64,
     finished: u64,
-    /// Keyed by submit number; only running submits that rendered to a
-    /// canvas, with the presented frames they end.
-    running_canvas_submits: HashMap<u64, Vec<FrameEnd>>,
-    canvases: HashMap<RemoteTextureOwnerId, Canvas>,
-    canvases_at_frame_limit: u32,
-    /// `None` while the content process may send another submit.
-    throttle: Option<Throttle>,
-    submits_in_flight_markers: CountMarkers,
+    /// Since when the content process can't send another, or `None`.
+    throttled_since: Option<ProfilerTime>,
+    in_flight_markers: CountMarkers,
 }
 
-impl QueueSubmitPacerState {
-    fn is_at_frame_limit(&self, frames: u32) -> bool {
-        self.max_frames_in_flight_per_canvas
-            .is_some_and(|max| frames >= max.get())
-    }
-
-    fn set_frames_in_flight(&mut self, canvas_id: RemoteTextureOwnerId, frames: u32) {
-        let Some(canvas) = self.canvases.get_mut(&canvas_id) else {
-            return;
-        };
-        let old_frames = std::mem::replace(&mut canvas.frames_in_flight, frames);
-        canvas.frames_in_flight_markers.set(frames.into());
-        match (
-            self.is_at_frame_limit(old_frames),
-            self.is_at_frame_limit(frames),
-        ) {
-            (false, true) => self.canvases_at_frame_limit += 1,
-            (true, false) => self.canvases_at_frame_limit -= 1,
-            _ => {}
-        }
-    }
-
-    fn canvas_at_frame_limit(&self) -> Option<RemoteTextureOwnerId> {
-        self.canvases
-            .iter()
-            .find(|(_, canvas)| self.is_at_frame_limit(canvas.frames_in_flight))
-            .map(|(&id, _)| id)
-    }
-}
-
-/// Keeps state only for submits still running on the GPU and canvases with a
-/// live swap chain, so a hostile content process can't grow it.
-pub(crate) struct QueueSubmitPacer {
-    queue_id: id::QueueId,
+/// Keeps the content process within a limit of submits on a queue, or frames
+/// on a canvas, that it has sent but the GPU hasn't finished. Keeps only
+/// counts, so a hostile content process can't grow it.
+struct Pacer {
+    ipc: ThrottleIpc,
+    max_in_flight: NonZeroU32,
+    unit: &'static str,
+    limit_row: String,
     /// The thread markers are attributed to, since some are recorded elsewhere.
     thread: MarkerThreadId,
-    ipc: QueueSubmitThrottleIpc,
-    max_in_flight_submits: Option<NonZeroU32>,
-    state: Mutex<QueueSubmitPacerState>,
+    state: Mutex<PacerState>,
 }
 
-impl QueueSubmitPacer {
-    /// Sets up `queue_id`'s throttle. Returns `None`, after which the queue is
-    /// simply unthrottled, if both limits are off or the setup fails.
-    pub(crate) fn new(parent: WebGPUParentPtr, queue_id: id::QueueId) -> Option<QueueSubmitPacer> {
-        let max_in_flight_submits = NonZeroU32::new(static_prefs::pref!(
-            "dom.webgpu.max-in-flight-submits-per-queue"
-        ));
-        let max_frames_in_flight_per_canvas = NonZeroU32::new(static_prefs::pref!(
-            "dom.webgpu.max-frames-in-flight-per-canvas"
-        ));
-        if max_in_flight_submits.is_none() && max_frames_in_flight_per_canvas.is_none() {
-            return None;
-        }
-        let object = unsafe { wgpu_parent_create_queue_submit_throttle(parent, queue_id) };
+impl Pacer {
+    /// Sets up the throttle of `actor`'s `target`. Returns `None`, after which
+    /// it is simply unpaced, if its limit is off or the setup fails. Must be
+    /// called on the `WebGPUParent`'s thread.
+    fn new(parent: WebGPUParentPtr, actor: ProfilerActor, target: PacerTarget) -> Option<Pacer> {
+        let max_in_flight = NonZeroU32::new(match target {
+            PacerTarget::Submits(_) => {
+                static_prefs::pref!("dom.webgpu.max-in-flight-submits-per-queue")
+            }
+            PacerTarget::Frames(_) => {
+                static_prefs::pref!("dom.webgpu.max-frames-in-flight-per-canvas")
+            }
+        })?;
+        let object = match target {
+            PacerTarget::Submits(queue_id) => unsafe {
+                wgpu_parent_create_queue_submit_throttle(parent, queue_id)
+            },
+            PacerTarget::Frames(canvas_id) => unsafe {
+                wgpu_parent_create_frame_throttle(parent, canvas_id)
+            },
+        };
         if object.is_null() {
             return None;
         }
-        let ipc = QueueSubmitThrottleIpc {
+        let ipc = ThrottleIpc {
             object,
-            header: unsafe { wgpu_parent_queue_submit_throttle_header(object) }.cast(),
+            header: unsafe { wgpu_parent_throttle_header(object) }.cast(),
         };
-        ipc.header().max_in_flight_submits.store(
-            max_in_flight_submits.map_or(0, |max| max.get().into()),
-            SeqCst,
-        );
+        let (unit, in_flight_row, limit_row) = match target {
+            PacerTarget::Submits(queue_id) => (
+                "submits in flight",
+                queue_profiler_name(actor, ProfilerRow::SubmitsInFlight, queue_id),
+                queue_profiler_name(actor, ProfilerRow::SubmitLimitReached, queue_id),
+            ),
+            PacerTarget::Frames(canvas_id) => (
+                "frames in flight",
+                canvas_profiler_name(actor, ProfilerRow::FramesInFlight, canvas_id),
+                canvas_profiler_name(actor, ProfilerRow::FrameLimitReached, canvas_id),
+            ),
+        };
         let thread = MarkerThreadId::current_thread();
-        let pacer = QueueSubmitPacer {
-            queue_id,
-            thread,
+        let pacer = Pacer {
             ipc,
-            max_in_flight_submits,
-            state: Mutex::new(QueueSubmitPacerState {
-                max_frames_in_flight_per_canvas,
+            max_in_flight,
+            unit,
+            limit_row,
+            thread,
+            state: Mutex::new(PacerState {
                 received: 0,
                 finished: 0,
-                running_canvas_submits: HashMap::new(),
-                canvases: HashMap::new(),
-                canvases_at_frame_limit: 0,
-                throttle: None,
-                submits_in_flight_markers: CountMarkers::new(
-                    queue_profiler_name(ProfilerRow::SubmitsInFlight, queue_id),
-                    "submits in flight",
-                    thread,
-                ),
+                throttled_since: None,
+                in_flight_markers: CountMarkers::new(in_flight_row, unit, thread),
             }),
         };
         pacer.update_allowance(&mut pacer.state.lock().unwrap());
         Some(pacer)
     }
 
-    fn on_submit_received(&self, canvases: &[RemoteTextureOwnerId]) -> u64 {
+    /// Counts a submit or frame as received, in the order the content process
+    /// sent them, and returns its number.
+    fn on_received(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.received += 1;
         let in_flight = state.received - state.finished;
-        state.submits_in_flight_markers.set(in_flight);
-        let seq = state.received;
-        if !canvases.is_empty() {
-            state.running_canvas_submits.insert(seq, Vec::new());
-            for &canvas_id in canvases {
-                state
-                    .canvases
-                    .entry(canvas_id)
-                    .or_insert_with(|| Canvas::new(canvas_id, self.thread))
-                    .last_submit = seq;
-            }
-        }
+        state.in_flight_markers.set(in_flight);
         self.update_allowance(&mut state);
-        seq
+        state.received
     }
 
-    /// The canvas's frame is done once its last submit is, and then
-    /// `present_guard` is dropped. If that submit is already done, or there is
-    /// none, it is dropped now.
-    pub(crate) fn on_present(
-        &self,
-        canvas_id: RemoteTextureOwnerId,
-        present_guard: Option<Box<PresentProfilerGuard>>,
-    ) {
-        let mut state = self.state.lock().unwrap();
-        let state = &mut *state;
-        let Some(canvas) = state.canvases.get_mut(&canvas_id) else {
-            return;
-        };
-        let last_submit = std::mem::take(&mut canvas.last_submit);
-        let frames = canvas.frames_in_flight + 1;
-        let Some(frame_ends) = state.running_canvas_submits.get_mut(&last_submit) else {
-            return;
-        };
-        // Checking for the canvas keeps each list within the number of
-        // canvases.
-        if frame_ends
-            .iter()
-            .any(|frame_end| frame_end.canvas_id == canvas_id)
-        {
-            return;
-        }
-        frame_ends.push(FrameEnd {
-            canvas_id,
-            present_guard,
-        });
-        state.set_frames_in_flight(canvas_id, frames);
-        self.update_allowance(state);
-    }
-
-    pub(crate) fn on_canvas_dropped(&self, canvas_id: RemoteTextureOwnerId) {
-        let mut state = self.state.lock().unwrap();
-        state.set_frames_in_flight(canvas_id, 0);
-        if state.canvases.remove(&canvas_id).is_some() {
-            self.update_allowance(&mut state);
-        }
-    }
-
-    /// May be called on any thread, once per submit, in any order.
-    fn on_submit_done(&self, seq: u64) {
+    /// May be called on any thread, once per received submit or frame, in any
+    /// order.
+    fn on_done(&self) {
         let mut state = self.state.lock().unwrap();
         state.finished += 1;
         let in_flight = state.received - state.finished;
-        state.submits_in_flight_markers.set(in_flight);
-        for FrameEnd {
-            canvas_id,
-            present_guard,
-        } in state
-            .running_canvas_submits
-            .remove(&seq)
-            .unwrap_or_default()
-        {
-            drop(present_guard);
-            // An id reused after a drop may find a canvas without these frames.
-            if let Some(frames) = state
-                .canvases
-                .get(&canvas_id)
-                .and_then(|canvas| canvas.frames_in_flight.checked_sub(1))
-            {
-                state.set_frames_in_flight(canvas_id, frames);
-            }
-        }
+        state.in_flight_markers.set(in_flight);
         self.update_allowance(&mut state);
     }
 
-    fn update_allowance(&self, state: &mut QueueSubmitPacerState) {
-        let header = self.ipc.header();
-        let in_flight_allowed = self
-            .max_in_flight_submits
-            .map_or(u64::MAX, |max| state.finished + u64::from(max.get()));
-        let mut allowed = in_flight_allowed;
-        if state.canvases_at_frame_limit != 0 {
-            // Allow nothing the content process hasn't already sent.
-            allowed = allowed.min(state.received);
-        }
-
-        if state.received >= in_flight_allowed {
-            self.set_throttle_reason(state, QueueSubmitThrottleReason::SubmitsInFlight);
-        } else if state.received >= allowed {
-            self.set_throttle_reason(state, QueueSubmitThrottleReason::FramesInFlight);
-        } else {
+    fn update_allowance(&self, state: &mut PacerState) {
+        let allowed = state.finished + u64::from(self.max_in_flight.get());
+        if state.received < allowed {
             self.end_throttle(state);
+        } else if state.throttled_since.is_none() {
+            state.throttled_since = Some(ProfilerTime::now());
         }
+        let header = self.ipc.header();
         header.received.store(state.received, SeqCst);
         header.finished.store(state.finished, SeqCst);
         header.allowed_seq.store(allowed, SeqCst);
@@ -853,143 +802,333 @@ impl QueueSubmitPacer {
         }
     }
 
-    fn set_throttle_reason(
-        &self,
-        state: &mut QueueSubmitPacerState,
-        reason: QueueSubmitThrottleReason,
-    ) {
-        if state
-            .throttle
-            .as_ref()
-            .is_some_and(|throttle| throttle.reason == reason)
-        {
-            return;
-        }
-        self.end_throttle(state);
-        let (limit, canvas) = match reason {
-            QueueSubmitThrottleReason::SubmitsInFlight => (self.max_in_flight_submits, None),
-            QueueSubmitThrottleReason::FramesInFlight => (
-                state.max_frames_in_flight_per_canvas,
-                state.canvas_at_frame_limit(),
-            ),
-        };
-        state.throttle = Some(Throttle {
-            reason,
-            limit,
-            canvas,
-            start: ProfilerTime::now(),
-        });
-    }
-
-    fn end_throttle(&self, state: &mut QueueSubmitPacerState) {
-        let Some(throttle) = state.throttle.take() else {
+    fn end_throttle(&self, state: &mut PacerState) {
+        let Some(since) = state.throttled_since.take() else {
             return;
         };
         if !gecko_profiler::thread_is_being_profiled_for_markers(self.thread) {
             return;
         }
-        let text = throttle.to_string();
         add_interval_marker(
-            &queue_profiler_name(ProfilerRow::SubmitLimitReached, self.queue_id),
-            MarkerTiming::interval_until_now_from(throttle.start),
+            &self.limit_row,
+            MarkerTiming::interval_until_now_from(since),
             self.thread,
-            &text,
+            &format!("{} limit ({})", self.unit, self.max_in_flight),
         );
+    }
+}
+
+/// A submit or frame received by a `Pacer`, which it counts as done once
+/// dropped.
+struct PacedItem {
+    pacer: Arc<Pacer>,
+    seq: u64,
+}
+
+impl PacedItem {
+    fn received(pacer: Arc<Pacer>) -> PacedItem {
+        let seq = pacer.on_received();
+        PacedItem { pacer, seq }
+    }
+}
+
+impl Drop for PacedItem {
+    fn drop(&mut self) {
+        self.pacer.on_done();
+    }
+}
+
+/// Which running submit finishes each canvas's presented frame, for presents
+/// of shared textures. Keeps state only for running submits and canvases with a
+/// live swap chain, so a hostile content process can't grow it.
+#[derive(Default)]
+struct FrameEnds {
+    /// Numbers the submits that render to a canvas.
+    submits: u64,
+    /// For each canvas, its last submit since it last presented, or 0.
+    last_submits: HashMap<RemoteTextureOwnerId, u64>,
+    /// The running submits that render to a canvas, with the presents whose
+    /// frames they finish.
+    running: HashMap<u64, Vec<Box<PresentGuard>>>,
+}
+
+type SharedFrameEnds = Arc<Mutex<FrameEnds>>;
+
+impl FrameEnds {
+    /// Returns the submit's number, or `None` if it renders to no canvas.
+    fn on_submit(&mut self, canvases: &[RemoteTextureOwnerId]) -> Option<u64> {
+        if canvases.is_empty() {
+            return None;
+        }
+        self.submits += 1;
+        let seq = self.submits;
+        self.running.insert(seq, Vec::new());
+        for &canvas_id in canvases {
+            self.last_submits.insert(canvas_id, seq);
+        }
+        Some(seq)
+    }
+
+    /// Holds `guard` until its canvas's last submit is done. Returns it if that
+    /// is already done, or there is none, for the caller to drop outside the
+    /// lock.
+    fn on_present(&mut self, guard: Box<PresentGuard>) -> Option<Box<PresentGuard>> {
+        let Some(last_submit) = self
+            .last_submits
+            .get_mut(&guard.canvas_id)
+            .map(std::mem::take)
+        else {
+            return Some(guard);
+        };
+        let Some(guards) = self.running.get_mut(&last_submit) else {
+            return Some(guard);
+        };
+        // Checking for the canvas keeps each list within the number of
+        // canvases.
+        if guards.iter().any(|held| held.canvas_id == guard.canvas_id) {
+            return Some(guard);
+        }
+        guards.push(guard);
+        None
+    }
+
+    /// Returns the presents whose frames submit `seq` finished, for the caller
+    /// to drop outside the lock.
+    fn on_submit_done(&mut self, seq: u64) -> Vec<Box<PresentGuard>> {
+        self.running.remove(&seq).unwrap_or_default()
+    }
+}
+
+/// The pacing and profiler state of a live queue.
+#[derive(Clone)]
+pub(crate) struct QueuePacing {
+    /// `None` if the queue's submits aren't paced.
+    submit_pacer: Option<Arc<Pacer>>,
+    profiler_slots: SharedProfilerSlots,
+    frame_ends: SharedFrameEnds,
+}
+
+impl QueuePacing {
+    /// Must be called on the `WebGPUParent`'s thread.
+    pub(crate) fn new(
+        parent: WebGPUParentPtr,
+        actor: ProfilerActor,
+        queue_id: id::QueueId,
+    ) -> QueuePacing {
+        QueuePacing {
+            submit_pacer: Pacer::new(parent, actor, PacerTarget::Submits(queue_id)).map(Arc::new),
+            profiler_slots: SharedProfilerSlots::default(),
+            frame_ends: SharedFrameEnds::default(),
+        }
+    }
+}
+
+/// The pacing and profiler state of a live swap chain.
+#[derive(Clone)]
+pub(crate) struct CanvasPacing {
+    /// `None` if the canvas's frames aren't paced.
+    frame_pacer: Option<Arc<Pacer>>,
+    profiler_slots: SharedProfilerSlots,
+}
+
+impl CanvasPacing {
+    /// Must be called on the `WebGPUParent`'s thread.
+    pub(crate) fn new(
+        parent: WebGPUParentPtr,
+        actor: ProfilerActor,
+        canvas_id: RemoteTextureOwnerId,
+    ) -> CanvasPacing {
+        CanvasPacing {
+            frame_pacer: Pacer::new(parent, actor, PacerTarget::Frames(canvas_id)).map(Arc::new),
+            profiler_slots: SharedProfilerSlots::default(),
+        }
+    }
+}
+
+/// Records a present's row, and counts its frame as done, when dropped. C++
+/// owns it, from `wgpu_server_present_guard_new` until the present's frame is
+/// ready or the present fails, and then drops it with
+/// `wgpu_server_present_guard_drop`, or hands it to
+/// `wgpu_server_present_guard_drop_after_frame`.
+pub struct PresentGuard {
+    actor: ProfilerActor,
+    canvas_id: RemoteTextureOwnerId,
+    remote_texture_id: u64,
+    /// `None` if the present failed before finding its swap chain, since only
+    /// C++ knows the queue.
+    queue_id: Option<id::QueueId>,
+    /// `None` if the canvas's frames aren't paced.
+    paced: Option<PacedItem>,
+    row: PhaseRow,
+}
+
+/// Starts a present of `remote_texture_id` on `canvas_id`, which the content
+/// process sent with `info`. Must be called on the `WebGPUParent`'s thread.
+#[no_mangle]
+pub extern "C" fn wgpu_server_present_guard_new(
+    global: &Global,
+    canvas_id: RemoteTextureOwnerId,
+    remote_texture_id: RemoteTextureId,
+    info: MessageProfilerInfo,
+) -> Box<PresentGuard> {
+    let (frame_pacer, slots) = match global.canvas_pacing(canvas_id) {
+        Some(pacing) => (pacing.frame_pacer, Some(pacing.profiler_slots)),
+        None => (None, None),
+    };
+    let row = PhaseRow::new(slots, info);
+    Box::new(PresentGuard {
+        actor: global.profiler_actor(),
+        canvas_id,
+        remote_texture_id: remote_texture_id.0,
+        queue_id: None,
+        paced: frame_pacer.map(PacedItem::received),
+        row,
+    })
+}
+
+impl Drop for PresentGuard {
+    fn drop(&mut self) {
+        let end = ProfilerTime::now();
+        if self.row.is_profiled() {
+            let mut name = canvas_profiler_name(self.actor, ProfilerRow::Present, self.canvas_id);
+            push_slot(&mut name, self.row.slot());
+            let label = match &self.paced {
+                Some(paced) => format!("frame #{}", paced.seq),
+                None => "present".to_string(),
+            };
+            let mut outcome = format!("remote texture {}", self.remote_texture_id);
+            if let Some(queue_id) = self.queue_id {
+                let _ = write!(outcome, ", {}", QueueLabel(queue_id));
+            }
+            self.row
+                .add_markers(&name, &label, self.paced.is_some(), &outcome, &end);
+        }
+        self.row.free(&end);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wgpu_server_present_guard_set_queue(
+    guard: &mut PresentGuard,
+    queue_id: id::QueueId,
+) {
+    guard.queue_id = Some(queue_id);
+}
+
+/// Drops `guard` once the GPU has finished its frame's last submit, or now if
+/// that is done or its queue is unknown.
+#[no_mangle]
+pub extern "C" fn wgpu_server_present_guard_drop_after_frame(
+    global: &Global,
+    guard: Box<PresentGuard>,
+) {
+    let Some(pacing) = guard
+        .queue_id
+        .and_then(|queue_id| global.queue_pacing(queue_id))
+    else {
+        return;
+    };
+    let guard = pacing.frame_ends.lock().unwrap().on_present(guard);
+    drop(guard);
+}
+
+#[no_mangle]
+pub extern "C" fn wgpu_server_present_guard_drop(guard: Option<Box<PresentGuard>>) {
+    drop(guard);
+}
+
+/// Forgets `canvas`, whose swap chain on `queue_id` is gone.
+#[no_mangle]
+pub extern "C" fn wgpu_server_queue_canvas_dropped(
+    global: &Global,
+    queue_id: id::QueueId,
+    canvas: RemoteTextureOwnerId,
+) {
+    if let Some(pacing) = global.queue_pacing(queue_id) {
+        pacing
+            .frame_ends
+            .lock()
+            .unwrap()
+            .last_submits
+            .remove(&canvas);
     }
 }
 
 /// Reports from `Drop` so that submits that never reach the GPU, and poll tasks
 /// dropped without running, also end.
 pub(crate) struct QueueSubmitGuard {
+    actor: ProfilerActor,
     queue_id: id::QueueId,
-    /// The queue's pacer, and this submit's number in it.
-    paced: Option<(Arc<QueueSubmitPacer>, u64)>,
-    start: ProfilerTime,
-    /// The submitting thread, since the guard is usually dropped on another one.
-    thread: MarkerThreadId,
+    /// `None` if the queue's submits aren't paced.
+    paced: Option<PacedItem>,
+    /// The number `FrameEnds` gave the submit, if it renders to a canvas.
+    frame_end: Option<(SharedFrameEnds, u64)>,
+    row: PhaseRow,
     /// `None` until the submission reaches the GPU.
     submission_index: Option<wgc::SubmissionIndex>,
 }
 
 impl QueueSubmitGuard {
-    /// Starts a submit that renders to `canvases`, which the content process
-    /// sent at `sent_at` (see `wgpu_raw_profiler_time`). Call this in the order the
-    /// content process sent the submits.
+    /// Starts a submit on `actor`'s `queue_id` that renders to `canvases`,
+    /// sent by the content process with `info`. `pacing` is `None` if the
+    /// queue is gone. Call this in the order the content process sent the
+    /// submits.
     pub(crate) fn new(
+        actor: ProfilerActor,
         queue_id: id::QueueId,
-        pacer: Option<Arc<QueueSubmitPacer>>,
+        pacing: Option<QueuePacing>,
         canvases: &[RemoteTextureOwnerId],
-        sent_at: u64,
+        info: MessageProfilerInfo,
     ) -> Self {
-        let paced = pacer.map(|pacer| {
-            let seq = pacer.on_submit_received(canvases);
-            (pacer, seq)
-        });
-        let guard = QueueSubmitGuard {
-            queue_id,
-            paced,
-            start: ProfilerTime::now(),
-            thread: MarkerThreadId::current_thread(),
-            submission_index: None,
+        let (submit_pacer, slots, frame_ends) = match pacing {
+            Some(pacing) => (
+                pacing.submit_pacer,
+                Some(pacing.profiler_slots),
+                Some(pacing.frame_ends),
+            ),
+            None => (None, None, None),
         };
-        // `sent_at` is 0 unless profiling, so this skips the formatting.
-        if sent_at != 0 {
-            let text = match &guard.paced {
-                Some((_, seq)) => format!("submit #{seq}"),
-                None => String::new(),
-            };
-            add_delivery_marker(
-                &guard.profiler_name(Phase::Delivery),
-                sent_at,
-                guard.start.clone(),
-                guard.thread,
-                &text,
-            );
+        let row = PhaseRow::new(slots, info);
+        let frame_end = frame_ends.and_then(|frame_ends| {
+            let seq = frame_ends.lock().unwrap().on_submit(canvases)?;
+            Some((frame_ends, seq))
+        });
+        QueueSubmitGuard {
+            actor,
+            queue_id,
+            paced: submit_pacer.map(PacedItem::received),
+            frame_end,
+            row,
+            submission_index: None,
         }
-        guard
     }
 
     pub(crate) fn submitted(&mut self, submission_index: wgc::SubmissionIndex) {
         self.submission_index = Some(submission_index);
     }
-
-    fn profiler_name(&self, phase: Phase) -> String {
-        let (seq, max_in_flight) = match &self.paced {
-            Some((pacer, seq)) => (
-                *seq,
-                pacer
-                    .max_in_flight_submits
-                    .map_or(0, |max| max.get().into()),
-            ),
-            None => (0, 0),
-        };
-        submit_profiler_name(self.queue_id, seq, max_in_flight, phase)
-    }
 }
 
 impl Drop for QueueSubmitGuard {
     fn drop(&mut self) {
-        if let Some((pacer, seq)) = &self.paced {
-            pacer.on_submit_done(*seq);
+        let end = ProfilerTime::now();
+        if self.row.is_profiled() {
+            let mut name = queue_profiler_name(self.actor, ProfilerRow::Submit, self.queue_id);
+            push_slot(&mut name, self.row.slot());
+            let label = match &self.paced {
+                Some(paced) => format!("submit #{}", paced.seq),
+                None => "submit".to_string(),
+            };
+            let outcome = match self.submission_index {
+                Some(index) => format!("wgpu submission {index}"),
+                None => "failed".to_string(),
+            };
+            self.row
+                .add_markers(&name, &label, self.paced.is_some(), &outcome, &end);
         }
-        if !gecko_profiler::thread_is_being_profiled_for_markers(self.thread) {
-            return;
+        self.row.free(&end);
+        if let Some((frame_ends, seq)) = &self.frame_end {
+            let guards = frame_ends.lock().unwrap().on_submit_done(*seq);
+            drop(guards);
         }
-        let mut text = match &self.paced {
-            Some((_, seq)) => format!("submit #{seq}, "),
-            None => String::new(),
-        };
-        match self.submission_index {
-            Some(index) => {
-                let _ = write!(text, "wgpu submission {index}");
-            }
-            None => text.push_str("failed"),
-        }
-        add_interval_marker(
-            &self.profiler_name(Phase::Execution),
-            MarkerTiming::interval_until_now_from(self.start.clone()),
-            self.thread,
-            &text,
-        );
     }
 }

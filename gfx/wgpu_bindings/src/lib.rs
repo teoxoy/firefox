@@ -291,8 +291,7 @@ pub(crate) enum Message<'a> {
         Cow<'a, [id::CommandBufferId]>,
         Cow<'a, [id::TextureId]>,
         Cow<'a, [crate::ExternalTextureSourceId]>,
-        /// When the content process sent this; see `wgpu_raw_profiler_time`.
-        u64,
+        crate::submit_throttle::MessageProfilerInfo,
     ),
     QueueOnSubmittedWorkDone {
         device_id: id::DeviceId,
@@ -313,8 +312,7 @@ pub(crate) enum Message<'a> {
         command_buffer_id: id::CommandBufferId,
         remote_texture_id: RemoteTextureId,
         remote_texture_owner_id: RemoteTextureOwnerId,
-        /// When the content process sent this; see `wgpu_raw_profiler_time`.
-        sent_at: u64,
+        profiler_info: crate::submit_throttle::MessageProfilerInfo,
     },
     SwapChainDrop {
         remote_texture_owner_id: RemoteTextureOwnerId,

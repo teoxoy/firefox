@@ -932,6 +932,8 @@ pub extern "C" fn wgpu_client_create_swap_chain(
     client.queue_message(&message);
 }
 
+/// `content_start` is when the frame started, from `wgpu_raw_profiler_time`,
+/// and `wait` is from the `wgpu_client_throttle_wait` that started it.
 #[no_mangle]
 pub extern "C" fn wgpu_client_swap_chain_present(
     client: &Client,
@@ -940,6 +942,8 @@ pub extern "C" fn wgpu_client_swap_chain_present(
     command_buffer_id: id::CommandBufferId,
     remote_texture_id: crate::RemoteTextureId,
     remote_texture_owner_id: crate::RemoteTextureOwnerId,
+    content_start: u64,
+    wait: crate::submit_throttle::ThrottleWait,
 ) {
     let message = Message::SwapChainPresent {
         texture_id,
@@ -947,7 +951,7 @@ pub extern "C" fn wgpu_client_swap_chain_present(
         command_buffer_id,
         remote_texture_id,
         remote_texture_owner_id,
-        sent_at: crate::submit_throttle::wgpu_raw_profiler_time(),
+        profiler_info: crate::submit_throttle::MessageProfilerInfo::sent_now(content_start, wait),
     };
     client.queue_message(&message);
 }
@@ -967,6 +971,8 @@ pub extern "C" fn wgpu_client_swap_chain_drop(
     client.queue_message(&message);
 }
 
+/// `content_start` is when the `GPUQueue.submit()` call started, from
+/// `wgpu_raw_profiler_time`, and `wait` is from `wgpu_client_throttle_wait`.
 #[no_mangle]
 pub extern "C" fn wgpu_client_queue_submit(
     client: &Client,
@@ -974,13 +980,15 @@ pub extern "C" fn wgpu_client_queue_submit(
     command_buffers: FfiSlice<'_, id::CommandBufferId>,
     swap_chain_textures: FfiSlice<'_, id::TextureId>,
     external_texture_sources: FfiSlice<'_, crate::ExternalTextureSourceId>,
+    content_start: u64,
+    wait: crate::submit_throttle::ThrottleWait,
 ) {
     let message = Message::QueueSubmit(
         queue_id,
         Cow::Borrowed(unsafe { command_buffers.as_slice() }),
         Cow::Borrowed(unsafe { swap_chain_textures.as_slice() }),
         Cow::Borrowed(unsafe { external_texture_sources.as_slice() }),
-        crate::submit_throttle::wgpu_raw_profiler_time(),
+        crate::submit_throttle::MessageProfilerInfo::sent_now(content_start, wait),
     );
     client.queue_message(&message);
 }

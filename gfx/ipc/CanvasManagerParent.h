@@ -43,6 +43,9 @@ class CanvasManagerParent final : public PCanvasManagerParent {
   already_AddRefed<layers::PCanvasParent> AllocPCanvasParent();
 
   mozilla::ipc::IPCResult RecvInitialize(const uint32_t& aId);
+
+  // The id the content process gave this manager, or 0 before RecvInitialize.
+  uint32_t ManagerId() const { return mId; }
   mozilla::ipc::IPCResult RecvGetSnapshot(
       const uint32_t& aManagerId, const ActorId& aProtocolId,
       const Maybe<RemoteTextureOwnerId>& aOwnerId,

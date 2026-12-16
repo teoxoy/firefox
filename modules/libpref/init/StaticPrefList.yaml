@@ -6436,7 +6436,8 @@
   rust: true
 
 # How many presented frames per WebGPU canvas may be unfinished on the GPU
-# before GPUQueue.submit() blocks. 0 means unbounded. Read like the above.
+# before the getCurrentTexture() that starts the next frame blocks. 0 means
+# unbounded. Read in the GPU process when a canvas is configured.
 - name: dom.webgpu.max-frames-in-flight-per-canvas
   type: RelaxedAtomicUint32
   value: 2

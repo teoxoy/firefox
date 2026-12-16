@@ -157,6 +157,12 @@ CanvasManagerParent::AllocPWebGPUParent() {
     MOZ_ASSERT_UNREACHABLE("AllocPWebGPUParent without WebGPU");
     return nullptr;
   }
+  // WebGPUParent names itself by mId in profiler markers. Content always
+  // sends Initialize first, from CanvasManagerChild::Get().
+  if (NS_WARN_IF(!mId)) {
+    MOZ_ASSERT_UNREACHABLE("AllocPWebGPUParent without ID");
+    return nullptr;
+  }
 
   return MakeAndAddRef<webgpu::WebGPUParent>(mContentId);
 }

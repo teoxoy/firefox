@@ -11,6 +11,7 @@
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/dom/WebGPUBinding.h"
+#include "mozilla/gfx/CanvasManagerParent.h"
 #include "mozilla/gfx/FileHandleWrapper.h"
 #include "mozilla/gfx/Logging.h"
 #include "mozilla/gfx/gfxVars.h"
@@ -42,13 +43,47 @@ namespace mozilla::webgpu {
 
 static mozilla::LazyLogModule sLogger("WebGPU");
 
-// The GPU-process end of a queue's submit throttle, owned by the Rust pacer.
-struct QueueSubmitThrottleIpc {
+// The GPU-process end of a submit or frame throttle, owned by the Rust pacer.
+struct ThrottleIpc {
   ipc::SharedMemoryMapping mMapping;
   UniquePtr<CrossProcessSemaphore> mWakeup;
 };
 
+// Creates a throttle's shared memory and semaphore, and hands their handles to
+// aSend to send to the content process. Returns null on failure.
+template <typename Send>
+static ThrottleIpc* CreateThrottle(const char* aName, Send&& aSend) {
+  auto headerHandle =
+      ipc::shared_memory::Create(ffi::wgpu_throttle_header_size());
+  if (!headerHandle) {
+    return nullptr;
+  }
+  auto mapping = headerHandle.Map();
+  if (!mapping) {
+    return nullptr;
+  }
+  UniquePtr<CrossProcessSemaphore> wakeup(
+      CrossProcessSemaphore::Create(aName, 0));
+  if (!wakeup) {
+    return nullptr;
+  }
+  CrossProcessSemaphoreHandle wakeupHandle = wakeup->CloneHandle();
+  // On POSIX, Create() keeps an fd open just so CloneHandle() can work. We
+  // only clone once, so close it rather than hold an fd per throttle.
+  wakeup->CloseHandle();
+  if (!IsHandleValid(wakeupHandle) ||
+      !aSend(std::move(headerHandle), std::move(wakeupHandle))) {
+    return nullptr;
+  }
+  return new ThrottleIpc{std::move(mapping), std::move(wakeup)};
+}
+
 namespace ffi {
+
+extern WGPUProfilerActor wgpu_parent_profiler_actor(
+    WGPUWebGPUParentPtr aParent) {
+  return static_cast<WebGPUParent*>(aParent)->ProfilerActor();
+}
 
 extern bool wgpu_server_use_shared_texture_for_swap_chain(
     WGPUWebGPUParentPtr aParent, WGPUSwapChainId aSwapChainId) {
@@ -295,14 +330,15 @@ extern void wgpu_parent_queue_submit(
     uintptr_t aCommandBufferIdsLength, const WGPUTextureId* aTextureIds,
     uintptr_t aTextureIdsLength,
     const WGPUExternalTextureSourceId* aExternalTextureSourceIds,
-    uintptr_t aExternalTextureSourceIdsLength, uint64_t aSentAt) {
+    uintptr_t aExternalTextureSourceIdsLength,
+    WGPUMessageProfilerInfo aProfilerInfo) {
   auto* parent = static_cast<WebGPUParent*>(aParent);
   auto command_buffers = Span(aCommandBufferIds, aCommandBufferIdsLength);
   auto textures = Span(aTextureIds, aTextureIdsLength);
   auto externalTextureSources =
       Span(aExternalTextureSourceIds, aExternalTextureSourceIdsLength);
   parent->QueueSubmit(aQueueId, command_buffers, textures,
-                      externalTextureSources, aSentAt);
+                      externalTextureSources, aProfilerInfo);
 }
 
 extern void wgpu_parent_create_swap_chain(
@@ -330,12 +366,13 @@ extern void wgpu_parent_swap_chain_present(
     WGPUWebGPUParentPtr aParent, WGPUTextureId aTextureId,
     WGPUCommandEncoderId aCommandEncoderId,
     WGPUCommandBufferId aCommandBufferId, WGPURemoteTextureId aRemoteTextureId,
-    WGPURemoteTextureOwnerId aRemoteTextureOwnerId, uint64_t aSentAt) {
+    WGPURemoteTextureOwnerId aRemoteTextureOwnerId,
+    WGPUMessageProfilerInfo aProfilerInfo) {
   auto* parent = static_cast<WebGPUParent*>(aParent);
   auto remote_texture = layers::RemoteTextureId{aRemoteTextureId};
   auto owner = layers::RemoteTextureOwnerId{aRemoteTextureOwnerId};
   parent->SwapChainPresent(aTextureId, aCommandEncoderId, aCommandBufferId,
-                           remote_texture, owner, aSentAt);
+                           remote_texture, owner, aProfilerInfo);
 }
 
 extern void wgpu_parent_swap_chain_drop(
@@ -422,42 +459,36 @@ extern void wgpu_parent_weak_ptr_delete(void* aWeakPtr) {
 extern void* wgpu_parent_create_queue_submit_throttle(
     WGPUWebGPUParentPtr aParent, WGPUQueueId aQueueId) {
   auto* parent = static_cast<WebGPUParent*>(aParent);
-  auto headerHandle =
-      ipc::shared_memory::Create(wgpu_queue_submit_throttle_header_size());
-  if (!headerHandle) {
-    return nullptr;
-  }
-  auto mapping = headerHandle.Map();
-  if (!mapping) {
-    return nullptr;
-  }
-  UniquePtr<CrossProcessSemaphore> wakeup(
-      CrossProcessSemaphore::Create("WebGPUQueueSubmitThrottle", 0));
-  if (!wakeup) {
-    return nullptr;
-  }
-  CrossProcessSemaphoreHandle wakeupHandle = wakeup->CloneHandle();
-  // On POSIX, Create() keeps an fd open just so CloneHandle() can work. We
-  // only clone once, so close it rather than hold an fd per queue.
-  wakeup->CloseHandle();
-  if (!IsHandleValid(wakeupHandle) ||
-      !parent->SendSetQueueSubmitThrottle(aQueueId, std::move(headerHandle),
-                                          std::move(wakeupHandle))) {
-    return nullptr;
-  }
-  return new QueueSubmitThrottleIpc{std::move(mapping), std::move(wakeup)};
+  return CreateThrottle("WebGPUQueueSubmitThrottle",
+                        [&](ipc::MutableSharedMemoryHandle&& aHeader,
+                            CrossProcessSemaphoreHandle&& aWakeup) {
+                          return parent->SendSetQueueSubmitThrottle(
+                              aQueueId, std::move(aHeader), std::move(aWakeup));
+                        });
 }
 
-extern const void* wgpu_parent_queue_submit_throttle_header(void* aThrottle) {
-  return static_cast<QueueSubmitThrottleIpc*>(aThrottle)->mMapping.Address();
+extern void* wgpu_parent_create_frame_throttle(
+    WGPUWebGPUParentPtr aParent, WGPURemoteTextureOwnerId aCanvasId) {
+  auto* parent = static_cast<WebGPUParent*>(aParent);
+  return CreateThrottle("WebGPUFrameThrottle",
+                        [&](ipc::MutableSharedMemoryHandle&& aHeader,
+                            CrossProcessSemaphoreHandle&& aWakeup) {
+                          return parent->SendSetFrameThrottle(
+                              layers::RemoteTextureOwnerId{aCanvasId},
+                              std::move(aHeader), std::move(aWakeup));
+                        });
 }
 
-extern void wgpu_parent_queue_submit_throttle_signal(void* aThrottle) {
-  static_cast<QueueSubmitThrottleIpc*>(aThrottle)->mWakeup->Signal();
+extern const void* wgpu_parent_throttle_header(void* aThrottle) {
+  return static_cast<ThrottleIpc*>(aThrottle)->mMapping.Address();
 }
 
-extern void wgpu_parent_queue_submit_throttle_delete(void* aThrottle) {
-  delete static_cast<QueueSubmitThrottleIpc*>(aThrottle);
+extern void wgpu_parent_throttle_signal(void* aThrottle) {
+  static_cast<ThrottleIpc*>(aThrottle)->mWakeup->Signal();
+}
+
+extern void wgpu_parent_throttle_delete(void* aThrottle) {
+  delete static_cast<ThrottleIpc*>(aThrottle);
 }
 
 }  // namespace ffi
@@ -745,7 +776,7 @@ void WebGPUParent::QueueSubmit(RawId aQueueId,
                                Span<const RawId> aCommandBuffers,
                                Span<const RawId> aTextureIds,
                                Span<const RawId> aExternalTextureSourceIds,
-                               uint64_t aSentAt) {
+                               ffi::WGPUMessageProfilerInfo aProfilerInfo) {
   AutoTArray<ffi::WGPURemoteTextureOwnerId, 1> canvases;
   for (const auto& textureId : aTextureIds) {
     auto texture = mSharedTextures.find(textureId);
@@ -769,7 +800,7 @@ void WebGPUParent::QueueSubmit(RawId aQueueId,
         // it would be invalid to read from the external textures.
         ffi::wgpu_server_queue_submit_skipped(
             mContext.get(), aQueueId, {canvases.Elements(), canvases.Length()},
-            aSentAt);
+            aProfilerInfo);
         return;
       }
     }
@@ -792,7 +823,7 @@ void WebGPUParent::QueueSubmit(RawId aQueueId,
       mContext.get(), aQueueId,
       {aCommandBuffers.Elements(), aCommandBuffers.Length()},
       {signalSemaphores.Elements(), signalSemaphores.Length()},
-      {canvases.Elements(), canvases.Length()}, aSentAt);
+      {canvases.Elements(), canvases.Length()}, aProfilerInfo);
   // Check if index is valid. 0 means error.
   if (index != 0) {
     for (const auto& textureId : aTextureIds) {
@@ -811,6 +842,26 @@ void WebGPUParent::QueueSubmit(RawId aQueueId,
       }
     }
   }
+}
+
+ffi::WGPUProfilerActor WebGPUParent::ProfilerActor() {
+  auto* manager = static_cast<gfx::CanvasManagerParent*>(Manager());
+  MOZ_RELEASE_ASSERT(manager);
+  // AllocPWebGPUParent rejects managers without an id.
+  const uint32_t managerId = manager->ManagerId();
+  MOZ_RELEASE_ASSERT(managerId);
+  // Only content creates PWebGPU actors, so IPC gives them negative ids. They
+  // are never INT64_MIN (MSG_ROUTING_NONE), so negating one can't overflow.
+  const ActorId actorId = Id();
+  MOZ_RELEASE_ASSERT(actorId < 0);
+  // IPC checks both against the channel's peer when it receives the
+  // endpoint, so content can't forge them.
+  const base::ProcessId pid = OtherPid();
+  MOZ_RELEASE_ASSERT(pid > 0);
+  const GeckoChildID childId = OtherChildID();
+  MOZ_RELEASE_ASSERT(childId >= 0);
+  return {static_cast<uint32_t>(pid), static_cast<uint32_t>(childId), managerId,
+          static_cast<uint64_t>(-actorId)};
 }
 
 void WebGPUParent::OnSubmittedWorkDoneCallback(uint8_t* userdata) {
@@ -889,20 +940,20 @@ struct ReadbackPresentRequest {
       RefPtr<layers::RemoteTextureOwnerClient>& aRemoteTextureOwner,
       const layers::RemoteTextureId aTextureId,
       const layers::RemoteTextureOwnerId aOwnerId,
-      UniquePtr<ffi::WGPUPresentProfilerGuard> aProfilerGuard)
+      UniquePtr<ffi::WGPUPresentGuard> aPresentGuard)
       : mContext(aContext),
         mData(aData),
         mRemoteTextureOwner(aRemoteTextureOwner),
         mTextureId(aTextureId),
         mOwnerId(aOwnerId),
-        mProfilerGuard(std::move(aProfilerGuard)) {}
+        mPresentGuard(std::move(aPresentGuard)) {}
 
   const ffi::WGPUGlobal* mContext;
   RefPtr<PresentationData> mData;
   RefPtr<layers::RemoteTextureOwnerClient> mRemoteTextureOwner;
   const layers::RemoteTextureId mTextureId;
   const layers::RemoteTextureOwnerId mOwnerId;
-  UniquePtr<ffi::WGPUPresentProfilerGuard> mProfilerGuard;
+  UniquePtr<ffi::WGPUPresentGuard> mPresentGuard;
 };
 
 static void ReadbackPresentCallback(uint8_t* userdata,
@@ -1259,11 +1310,13 @@ RefPtr<gfx::FileHandleWrapper> WebGPUParent::GetDeviceFenceHandle(
 void WebGPUParent::SwapChainPresent(
     RawId aTextureId, RawId aCommandEncoderId, RawId aCommandBufferId,
     const layers::RemoteTextureId& aRemoteTextureId,
-    const layers::RemoteTextureOwnerId& aOwnerId, uint64_t aSentAt) {
-  // Records the present's profiler markers once it goes away.
-  UniquePtr<ffi::WGPUPresentProfilerGuard> profilerGuard(
-      ffi::wgpu_server_present_profiler_guard_new(
-          aOwnerId.mId, aRemoteTextureId.mId, aSentAt));
+    const layers::RemoteTextureOwnerId& aOwnerId,
+    ffi::WGPUMessageProfilerInfo aProfilerInfo) {
+  // Records the present's profiler markers, and counts its frame as done, once
+  // it goes away.
+  UniquePtr<ffi::WGPUPresentGuard> presentGuard(
+      ffi::wgpu_server_present_guard_new(mContext.get(), aOwnerId.mId,
+                                         aRemoteTextureId.mId, aProfilerInfo));
 
   // step 0: get the data associated with the swapchain
   const auto& lookup = mPresentationDataMap.find(aOwnerId);
@@ -1275,18 +1328,14 @@ void WebGPUParent::SwapChainPresent(
 
   RefPtr<PresentationData> data = lookup->second.get();
 
-  if (profilerGuard) {
-    ffi::wgpu_server_present_profiler_guard_set_queue(profilerGuard.get(),
-                                                      data->mQueueId);
-  }
-  // The compositor waits for a shared texture's GPU work, so such a present is
-  // done once its frame's last submit is. Readback presents keep the guard
-  // until the pixels are read back.
-  ffi::wgpu_server_queue_submit_pacer_present(
-      mContext.get(), data->mQueueId, aOwnerId.mId,
-      data->mUseSharedTextureInSwapChain ? profilerGuard.release() : nullptr);
+  ffi::wgpu_server_present_guard_set_queue(presentGuard.get(), data->mQueueId);
 
   if (data->mUseSharedTextureInSwapChain) {
+    // The compositor waits for a shared texture's GPU work, so such a frame is
+    // done once its last submit is. Readback presents keep the guard until the
+    // pixels are read back.
+    ffi::wgpu_server_present_guard_drop_after_frame(mContext.get(),
+                                                    presentGuard.release());
     auto it = mSharedTextures.find(aTextureId);
     if (it == mSharedTextures.end()) {
       MOZ_ASSERT_UNREACHABLE("unexpected to be called");
@@ -1374,7 +1423,7 @@ void WebGPUParent::SwapChainPresent(
   // copy.
   auto presentRequest = std::make_unique<ReadbackPresentRequest>(
       mContext.get(), data, mRemoteTextureOwner, aRemoteTextureId, aOwnerId,
-      std::move(profilerGuard));
+      std::move(presentGuard));
 
   ffi::WGPUBufferMapClosure closure = {
       &ReadbackPresentCallback,
@@ -1414,8 +1463,8 @@ void WebGPUParent::SwapChainDrop(const layers::RemoteTextureOwnerId& aOwnerId,
   }
 
   mPresentationDataMap.erase(lookup);
-  ffi::wgpu_server_queue_submit_pacer_canvas_dropped(
-      mContext.get(), data->mQueueId, aOwnerId.mId);
+  ffi::wgpu_server_queue_canvas_dropped(mContext.get(), data->mQueueId,
+                                        aOwnerId.mId);
 
   for (const auto bid : data->mAvailableBufferIds) {
     ffi::wgpu_server_buffer_drop(mContext.get(), bid);
@@ -1448,9 +1497,13 @@ ipc::IPCResult WebGPUParent::RecvMessages(
     uint32_t nrOfMessages, ipc::ByteBuf&& aSerializedMessages,
     nsTArray<ipc::ByteBuf>&& aDataBuffers,
     nsTArray<MutableSharedMemoryHandle>&& aShmems) {
-  AUTO_PROFILER_MARKER_FMT(
-      ffi::wgpu_profiler_row_name(ffi::WGPUProfilerRow_RecvMessages),
-      GRAPHICS_WebGPU, {}, "messages: {}", nrOfMessages);
+  nsAutoCString markerName;
+  if (profiler_thread_is_being_profiled_for_markers()) {
+    ffi::wgpu_profiler_row_name(ProfilerActor(),
+                                ffi::WGPUProfilerRow_RecvMessages, &markerName);
+  }
+  AUTO_PROFILER_MARKER_FMT(markerName.get(), GRAPHICS_WebGPU, {},
+                           "messages: {}", nrOfMessages);
   MOZ_ASSERT(mTempMappings.empty());
 
   mTempMappings.reserve(aShmems.Length());

@@ -65,10 +65,10 @@ struct default_delete<mozilla::webgpu::ffi::WGPUGlobal> {
 };
 
 template <>
-struct default_delete<mozilla::webgpu::ffi::WGPUPresentProfilerGuard> {
+struct default_delete<mozilla::webgpu::ffi::WGPUPresentGuard> {
  public:
-  void operator()(mozilla::webgpu::ffi::WGPUPresentProfilerGuard* aPtr) const {
-    mozilla::webgpu::ffi::wgpu_server_present_profiler_guard_drop(aPtr);
+  void operator()(mozilla::webgpu::ffi::WGPUPresentGuard* aPtr) const {
+    mozilla::webgpu::ffi::wgpu_server_present_guard_drop(aPtr);
   }
 };
 
