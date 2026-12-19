@@ -291,99 +291,68 @@ ipc::IPCResult WebGPUChild::RecvServerMessage(const ipc::ByteBuf& aByteBuf) {
   return IPC_OK();
 }
 
-// Returns an empty waiter if the throttle can't be set up, which leaves its
-// submits or frames unpaced.
-static ThrottleWaiter MapThrottleWaiter(
-    ipc::MutableSharedMemoryHandle&& aHeader,
-    CrossProcessSemaphoreHandle&& aWakeup) {
-  ThrottleWaiter waiter;
-  waiter.mMapping = aHeader.Map();
-  waiter.mHeader = ffi::wgpu_client_throttle_header(waiter.mMapping.Address(),
-                                                    waiter.mMapping.Size());
-  waiter.mWakeup.reset(CrossProcessSemaphore::Create(std::move(aWakeup)));
-  if (!waiter.mHeader || !waiter.mWakeup) {
-    return {};
+ipc::IPCResult WebGPUChild::RecvSetThrottleTable(
+    MutableSharedMemoryHandle&& aTable, CrossProcessSemaphoreHandle&& aWakeup) {
+  // A table that can't be set up leaves everything unpaced.
+  auto mapping = aTable.Map();
+  const auto* table =
+      ffi::wgpu_client_throttle_table(mapping.Address(), mapping.Size());
+  UniquePtr<CrossProcessSemaphore> wakeup(
+      CrossProcessSemaphore::Create(std::move(aWakeup)));
+  if (mThrottleTable || !table || !wakeup) {
+    return IPC_OK();
   }
-  waiter.mWakeup->CloseHandle();
-  return waiter;
-}
-
-ipc::IPCResult WebGPUChild::RecvSetQueueSubmitThrottle(
-    RawId aQueueId, MutableSharedMemoryHandle&& aHeader,
-    CrossProcessSemaphoreHandle&& aWakeup) {
-  ThrottleWaiter waiter =
-      MapThrottleWaiter(std::move(aHeader), std::move(aWakeup));
-  if (waiter.mHeader) {
-    mPendingQueueSubmitWaiters.insert_or_assign(aQueueId, std::move(waiter));
-  }
+  wakeup->CloseHandle();
+  mThrottleTableMapping = std::move(mapping);
+  mThrottleTable = table;
+  mThrottleWakeup = std::move(wakeup);
   return IPC_OK();
 }
 
-ipc::IPCResult WebGPUChild::RecvSetFrameThrottle(
-    const layers::RemoteTextureOwnerId& aOwnerId,
-    MutableSharedMemoryHandle&& aHeader,
-    CrossProcessSemaphoreHandle&& aWakeup) {
-  // A swap chain dropped since is no longer expected.
-  auto it = mPendingFrameWaiters.find(aOwnerId.mId);
-  if (it != mPendingFrameWaiters.end()) {
-    it->second = MapThrottleWaiter(std::move(aHeader), std::move(aWakeup));
+Maybe<uint32_t> WebGPUChild::AllocThrottleEntry(ffi::WGPUThrottleKind aKind) {
+  if (!mThrottleTable) {
+    return Nothing();
   }
-  return IPC_OK();
-}
-
-ThrottleWaiter WebGPUChild::TakeQueueSubmitWaiter(RawId aQueueId) {
-  auto it = mPendingQueueSubmitWaiters.find(aQueueId);
-  if (it == mPendingQueueSubmitWaiters.end()) {
-    return {};
+  const bool reuse = !mFreeThrottleEntries.empty();
+  const uint32_t entry =
+      reuse ? mFreeThrottleEntries.back() : mUsedThrottleEntries;
+  if (!ffi::wgpu_client_throttle_entry_claim(mThrottleTable, aKind, entry)) {
+    return Nothing();
   }
-  auto waiter = std::move(it->second);
-  mPendingQueueSubmitWaiters.erase(it);
-  return waiter;
-}
-
-void WebGPUChild::ExpectFrameWaiter(
-    const layers::RemoteTextureOwnerId& aOwnerId) {
-  mPendingFrameWaiters.try_emplace(aOwnerId.mId);
-}
-
-ThrottleWaiter WebGPUChild::TakeFrameWaiter(
-    const layers::RemoteTextureOwnerId& aOwnerId) {
-  auto it = mPendingFrameWaiters.find(aOwnerId.mId);
-  if (it == mPendingFrameWaiters.end() || !it->second.mHeader) {
-    return {};
+  if (reuse) {
+    mFreeThrottleEntries.pop_back();
+  } else {
+    ++mUsedThrottleEntries;
   }
-  auto waiter = std::move(it->second);
-  mPendingFrameWaiters.erase(it);
-  return waiter;
+  return Some(entry);
 }
 
-void WebGPUChild::ForgetFrameWaiter(
-    const layers::RemoteTextureOwnerId& aOwnerId) {
-  mPendingFrameWaiters.erase(aOwnerId.mId);
+void WebGPUChild::FreeThrottleEntry(uint32_t aEntry) {
+  mFreeThrottleEntries.push_back(aEntry);
 }
 
 ffi::WGPUThrottleWait WebGPUChild::WaitForThrottle(
-    const ThrottleWaiter& aWaiter, uint64_t aSeq) {
-  if (!aWaiter.mHeader) {
+    const Maybe<uint32_t>& aEntry, ffi::WGPUThrottleKind aKind, uint32_t aSeq) {
+  if (!aEntry || !mThrottleTable) {
     return {};
   }
-  struct Context {
-    WebGPUChild* mChild;
-    CrossProcessSemaphore* mWakeup;
-  } context{this, aWaiter.mWakeup.get()};
   ffi::WGPUThrottleWaitCallbacks callbacks = {
-      [](void* aContext, uint32_t aTimeoutMs) {
-        return static_cast<Context*>(aContext)->mWakeup->Wait(
+      [](void* aChild, uint32_t aTimeoutMs) {
+        return static_cast<WebGPUChild*>(aChild)->mThrottleWakeup->Wait(
             Some(TimeDuration::FromMilliseconds(aTimeoutMs)));
       },
-      [](void* aContext) {
-        WebGPUChild* child = static_cast<Context*>(aContext)->mChild;
+      [](void* aChild) {
+        auto* child = static_cast<WebGPUChild*>(aChild);
         // Once the actor is destroyed, IsChannelOpen() would go through a
         // toplevel actor that may already be freed.
         return child->CanSend() && child->IsChannelOpen();
       },
-      &context};
-  return ffi::wgpu_client_throttle_wait(aWaiter.mHeader, aSeq, callbacks);
+      [](void* aChild) {
+        static_cast<WebGPUChild*>(aChild)->FlushQueuedMessages("ThrottleWait");
+      },
+      this};
+  return ffi::wgpu_client_throttle_wait(mThrottleTable, aKind, *aEntry, aSeq,
+                                        callbacks);
 }
 
 void WebGPUChild::ScheduleFlushQueuedMessages() {
@@ -811,8 +780,9 @@ void WebGPUChild::ClearActorState() {
     mPendingOnSubmittedWorkDonePromises.clear();
   }
 
-  mPendingQueueSubmitWaiters.clear();
-  mPendingFrameWaiters.clear();
+  mThrottleTable = nullptr;
+  mThrottleWakeup = nullptr;
+  mThrottleTableMapping = {};
 }
 
 }  // namespace mozilla::webgpu

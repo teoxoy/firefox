@@ -8,7 +8,6 @@
 #include "ObjectModel.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/dom/BufferSourceBindingFwd.h"
-#include "mozilla/webgpu/ThrottleWaiter.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
 #include "mozilla/webgpu/ffi/wgpu.h"
 #include "nsWrapperCache.h"
@@ -68,8 +67,9 @@ class Queue final : public nsWrapperCache,
  private:
   virtual ~Queue();
 
-  ThrottleWaiter mSubmitWaiter;
-  uint64_t mSentSubmits = 0;
+  // The queue's entry of the throttle table, if its submits are paced.
+  const Maybe<uint32_t> mThrottleEntry;
+  uint32_t mSentSubmits = 0;
 
   // Index to use for the next submission containing external textures. Used to
   // keep track of when work involving external textures is done.

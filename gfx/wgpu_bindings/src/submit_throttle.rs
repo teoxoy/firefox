@@ -4,13 +4,15 @@
 
 //! How the GPU process paces `GPUQueue.submit()` calls and canvas frames.
 //!
-//! Each paced queue and canvas has a [`Pacer`], which shares a
-//! [`ThrottleHeader`] with the content process, and a semaphore with which it
-//! wakes the content process when the header changes. The content process
-//! blocks in `submit()`, or in the `getCurrentTexture()` that starts a frame,
-//! until the header allows the submit or frame. Submits and frames are
-//! numbered from 1 in the order the content process sends them; a frame is
-//! sent when it is presented.
+//! Each `PWebGPU` actor pair shares one [`ThrottleTable`], and a semaphore
+//! with which the GPU process wakes the content process when the table
+//! changes. One content thread uses an actor, so it waits for one thing at a
+//! time. Each paced queue and canvas has a [`Pacer`], which owns an entry of
+//! the table that the content process chose. The content process blocks in
+//! `submit()`, or in the `getCurrentTexture()` that starts a frame, until the
+//! entry allows the submit or frame. Submits and frames are numbered from 1 in
+//! the order the content process sends them, wrapping at `u32::MAX`; a frame
+//! is sent when it is presented.
 
 use crate::server::{Global, WebGPUParentPtr};
 use crate::{RemoteTextureId, RemoteTextureOwnerId};
@@ -29,45 +31,114 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::num::NonZeroU32;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Content may write anything here, so the GPU process only ever reads
-/// `waiting_for_seq`, to decide whether to signal.
-pub struct ThrottleHeader {
-    /// Written by the GPU process: the last submit or frame the content
-    /// process may send.
-    allowed_seq: AtomicU64,
-    /// Written by the content process: the submit or frame it is blocked on,
-    /// or 0.
-    waiting_for_seq: AtomicU64,
-    /// Written by the GPU process for profiler markers: how many submits or
-    /// frames it has received, and how many of those are done.
-    received: AtomicU64,
-    finished: AtomicU64,
+/// What a throttle paces. Each kind has its own in-flight limit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub enum ThrottleKind {
+    Submits,
+    Frames,
+}
+
+/// A paced queue or canvas, as the content process names it in
+/// `Message::SetThrottle`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum ThrottleTarget {
+    Submits(id::QueueId),
+    Frames(RemoteTextureOwnerId),
+}
+
+impl ThrottleTarget {
+    fn kind(self) -> ThrottleKind {
+        match self {
+            ThrottleTarget::Submits(_) => ThrottleKind::Submits,
+            ThrottleTarget::Frames(_) => ThrottleKind::Frames,
+        }
+    }
+}
+
+/// Fills 64 KiB.
+const THROTTLE_TABLE_CAPACITY: usize = 8190;
+
+/// Shared by an actor's throttles. Content may write anything here, so the GPU
+/// process only ever reads `waiting`, to decide whether to signal.
+pub struct ThrottleTable {
+    /// Written by the content process: the entry and seq it is blocked on, see
+    /// `waiting_word`, or 0.
+    waiting: AtomicU64,
+    /// Written by the GPU process before sharing the table: each
+    /// `ThrottleKind`'s in-flight limit, or 0 if it isn't paced.
+    max_in_flight: [AtomicU32; 2],
+    entries: [ThrottleEntry; THROTTLE_TABLE_CAPACITY],
+}
+
+const _: () = assert!(std::mem::size_of::<ThrottleTable>() == 64 * 1024);
+
+/// Written by the GPU process: how many submits or frames it has received,
+/// and how many of those are done. The content process may send up to
+/// `finished + max_in_flight`.
+pub struct ThrottleEntry {
+    received: AtomicU32,
+    finished: AtomicU32,
+}
+
+const WAITING: u64 = 1 << 63;
+
+fn waiting_word(entry: u32, seq: u32) -> u64 {
+    WAITING | (u64::from(entry) << 32) | u64::from(seq)
+}
+
+/// Whether `seq` is within `allowed`, the last seq allowed. Seqs wrap, but
+/// the ones compared are never more than an in-flight limit apart.
+fn is_allowed(allowed: u32, seq: u32) -> bool {
+    allowed.wrapping_sub(seq) as i32 >= 0
 }
 
 #[no_mangle]
-pub extern "C" fn wgpu_throttle_header_size() -> usize {
-    std::mem::size_of::<ThrottleHeader>()
+pub extern "C" fn wgpu_throttle_table_size() -> usize {
+    std::mem::size_of::<ThrottleTable>()
 }
 
-/// The header in the `len` bytes of shared memory at `data`, as received by
+/// The table in the `len` bytes of shared memory at `data`, as received by
 /// the content process, or null if they can't hold one.
 #[no_mangle]
-pub extern "C" fn wgpu_client_throttle_header(
+pub extern "C" fn wgpu_client_throttle_table(
     data: *const c_void,
     len: usize,
-) -> *const ThrottleHeader {
-    let header = data.cast::<ThrottleHeader>();
-    if header.is_null() || !header.is_aligned() || len < std::mem::size_of::<ThrottleHeader>() {
+) -> *const ThrottleTable {
+    let table = data.cast::<ThrottleTable>();
+    if table.is_null() || !table.is_aligned() || len < std::mem::size_of::<ThrottleTable>() {
         return std::ptr::null();
     }
-    header
+    table
 }
 
-/// How `wgpu_client_throttle_wait` reaches the throttle's semaphore and IPC
+/// Prepares `entry` of `table` for a new throttle of `kind`, before the
+/// content process sends it in `Message::SetThrottle`. Returns false if `kind`
+/// isn't paced or `entry` is out of range.
+#[no_mangle]
+pub extern "C" fn wgpu_client_throttle_entry_claim(
+    table: &ThrottleTable,
+    kind: ThrottleKind,
+    entry: u32,
+) -> bool {
+    let Some(shared) = table.entries.get(entry as usize) else {
+        return false;
+    };
+    if table.max_in_flight[kind as usize].load(SeqCst) == 0 {
+        return false;
+    }
+    // Until the GPU process claims the entry too, its previous throttle may
+    // still write it; the wait then flushes, so the claim arrives and resets it.
+    shared.received.store(0, SeqCst);
+    shared.finished.store(0, SeqCst);
+    true
+}
+
+/// How `wgpu_client_throttle_wait` reaches the table's semaphore and IPC
 /// channel, which C++ owns.
 #[repr(C)]
 pub struct ThrottleWaitCallbacks {
@@ -76,6 +147,9 @@ pub struct ThrottleWaitCallbacks {
     pub wait: unsafe extern "C" fn(user_data: *mut c_void, timeout_ms: u32) -> bool,
     /// Whether the GPU process is still reachable: a dead one never signals.
     pub can_send: unsafe extern "C" fn(user_data: *mut c_void) -> bool,
+    /// Sends queued messages, which the GPU process may need to allow `seq`,
+    /// such as the `Message::SetThrottle` of a reused entry.
+    pub flush: unsafe extern "C" fn(user_data: *mut c_void),
     pub user_data: *mut c_void,
 }
 
@@ -95,26 +169,37 @@ pub struct ThrottleWait {
 }
 
 /// Blocks until the GPU process allows the content process to send submit or
-/// frame `seq`, or until it is unreachable.
+/// frame `seq` of the `kind` throttle with `entry`, or until it is
+/// unreachable.
 #[no_mangle]
 pub unsafe extern "C" fn wgpu_client_throttle_wait(
-    header: &ThrottleHeader,
-    seq: u64,
+    table: &ThrottleTable,
+    kind: ThrottleKind,
+    entry: u32,
+    seq: u32,
     callbacks: ThrottleWaitCallbacks,
 ) -> ThrottleWait {
-    let received = header.received.load(SeqCst);
-    let finished = header.finished.load(SeqCst);
+    let Some(shared) = table.entries.get(entry as usize) else {
+        return ThrottleWait::default();
+    };
+    let max_in_flight = table.max_in_flight[kind as usize].load(SeqCst);
+    let received = shared.received.load(SeqCst);
+    let finished = shared.finished.load(SeqCst);
     let mut wait = ThrottleWait {
-        in_delivery: seq.saturating_sub(1).saturating_sub(received),
-        in_flight: received.saturating_sub(finished),
+        in_delivery: seq.wrapping_sub(1).wrapping_sub(received).into(),
+        in_flight: received.wrapping_sub(finished).into(),
         ..Default::default()
     };
-    let allowed = || seq <= header.allowed_seq.load(SeqCst);
+    let allowed = || {
+        let finished = shared.finished.load(SeqCst);
+        is_allowed(finished.wrapping_add(max_in_flight), seq)
+    };
     if !allowed() {
+        unsafe { (callbacks.flush)(callbacks.user_data) };
         // Publish what we wait for before re-checking, so that the GPU process
         // either sees it and signals, or raised the allowance before the
         // re-check.
-        header.waiting_for_seq.store(seq, SeqCst);
+        table.waiting.store(waiting_word(entry, seq), SeqCst);
         while !allowed() && unsafe { (callbacks.can_send)(callbacks.user_data) } {
             let slice_start = Instant::now();
             if !unsafe { (callbacks.wait)(callbacks.user_data, WAIT_SLICE_MS) } {
@@ -124,7 +209,7 @@ pub unsafe extern "C" fn wgpu_client_throttle_wait(
                 std::thread::sleep(slice.saturating_sub(slice_start.elapsed()));
             }
         }
-        header.waiting_for_seq.store(0, SeqCst);
+        table.waiting.store(0, SeqCst);
         // A wait that ended because the GPU process is gone wasn't throttling.
         wait.throttled = allowed();
     }
@@ -626,56 +711,124 @@ impl Drop for CountMarkers {
 }
 
 extern "C" {
-    /// Create the shared memory and semaphore of a throttle and send them to
-    /// the content process. Return null on failure.
-    fn wgpu_parent_create_queue_submit_throttle(
-        parent: WebGPUParentPtr,
-        queue_id: id::QueueId,
-    ) -> *mut c_void;
-    fn wgpu_parent_create_frame_throttle(
-        parent: WebGPUParentPtr,
-        canvas_id: RemoteTextureOwnerId,
-    ) -> *mut c_void;
-    fn wgpu_parent_throttle_header(throttle: *mut c_void) -> *const c_void;
+    /// Creates the shared memory of a `ThrottleTable` and its semaphore, and
+    /// sends them to the content process. Returns null on failure.
+    fn wgpu_parent_create_throttle_table(parent: WebGPUParentPtr) -> *mut c_void;
+    fn wgpu_parent_throttle_table_memory(table: *mut c_void) -> *const c_void;
     /// Wakes the content process. May be called on any thread.
-    fn wgpu_parent_throttle_signal(throttle: *mut c_void);
-    fn wgpu_parent_throttle_delete(throttle: *mut c_void);
+    fn wgpu_parent_throttle_table_signal(table: *mut c_void);
+    fn wgpu_parent_throttle_table_delete(table: *mut c_void);
 }
 
-/// The GPU-process end of a throttle's shared memory and semaphore, which C++
-/// owns.
-struct ThrottleIpc {
+struct EntryOwners {
+    last_generation: u64,
+    /// For each entry, the generation of the `Pacer` that owns it, or 0.
+    generations: Vec<u64>,
+}
+
+/// The GPU-process end of an actor's `ThrottleTable` and its semaphore, which
+/// C++ owns, shared by the actor's pacers.
+pub(crate) struct ThrottleTableIpc {
     object: *mut c_void,
     /// Valid until `object` is deleted.
-    header: *const ThrottleHeader,
+    table: *const ThrottleTable,
+    /// The GPU process's copy of `ThrottleTable::max_in_flight`.
+    max_in_flight: [u32; 2],
+    /// The content process reuses entries, maybe while a dropped throttle's
+    /// work still finishes, so only an entry's latest pacer may write it.
+    owners: Mutex<EntryOwners>,
 }
 
-// SAFETY: C++ allows signaling and deleting on any thread, and the header is
+// SAFETY: C++ allows signaling and deleting on any thread, and the table is
 // only accessed through atomics.
-unsafe impl Send for ThrottleIpc {}
-unsafe impl Sync for ThrottleIpc {}
+unsafe impl Send for ThrottleTableIpc {}
+unsafe impl Sync for ThrottleTableIpc {}
 
-impl ThrottleIpc {
-    fn header(&self) -> &ThrottleHeader {
-        unsafe { &*self.header }
+impl ThrottleTableIpc {
+    /// Returns `None`, after which nothing is paced, if both limits are off or
+    /// the setup fails. Must be called on the `WebGPUParent`'s thread.
+    pub(crate) fn new(parent: WebGPUParentPtr) -> Option<ThrottleTableIpc> {
+        let max_in_flight = [
+            static_prefs::pref!("dom.webgpu.max-in-flight-submits-per-queue"),
+            static_prefs::pref!("dom.webgpu.max-frames-in-flight-per-canvas"),
+        ];
+        if max_in_flight == [0, 0] {
+            return None;
+        }
+        let object = unsafe { wgpu_parent_create_throttle_table(parent) };
+        if object.is_null() {
+            return None;
+        }
+        let ipc = ThrottleTableIpc {
+            object,
+            table: unsafe { wgpu_parent_throttle_table_memory(object) }.cast(),
+            max_in_flight,
+            owners: Mutex::new(EntryOwners {
+                last_generation: 0,
+                generations: vec![0; THROTTLE_TABLE_CAPACITY],
+            }),
+        };
+        // The content process reads these only once it has a device, which
+        // the GPU process reports after this.
+        for (shared, max) in ipc.table().max_in_flight.iter().zip(max_in_flight) {
+            shared.store(max, SeqCst);
+        }
+        Some(ipc)
     }
 
-    fn signal(&self) {
-        unsafe { wgpu_parent_throttle_signal(self.object) }
+    fn table(&self) -> &ThrottleTable {
+        unsafe { &*self.table }
+    }
+
+    fn max_in_flight(&self, kind: ThrottleKind) -> Option<NonZeroU32> {
+        NonZeroU32::new(self.max_in_flight[kind as usize])
+    }
+
+    /// Takes `entry` over for a new pacer, resetting it. Returns the pacer's
+    /// generation, or `None` if `entry` is out of range.
+    fn claim(&self, entry: u32) -> Option<u64> {
+        let mut owners = self.owners.lock().unwrap();
+        let owners = &mut *owners;
+        let owner = owners.generations.get_mut(entry as usize)?;
+        owners.last_generation += 1;
+        *owner = owners.last_generation;
+        let shared = &self.table().entries[entry as usize];
+        shared.received.store(0, SeqCst);
+        shared.finished.store(0, SeqCst);
+        Some(owners.last_generation)
+    }
+
+    /// Publishes the counts of the pacer of `generation` to `entry`, if it
+    /// still owns it, and wakes the content process if it waits for a seq
+    /// within `allowed`. Seqs and counts are truncated to `u32`.
+    fn update(&self, entry: u32, generation: u64, received: u64, finished: u64, allowed: u64) {
+        let owners = self.owners.lock().unwrap();
+        if owners.generations.get(entry as usize) != Some(&generation) {
+            return;
+        }
+        let table = self.table();
+        let shared = &table.entries[entry as usize];
+        shared.received.store(received as u32, SeqCst);
+        shared.finished.store(finished as u32, SeqCst);
+
+        let waiting = table.waiting.load(SeqCst);
+        if waiting & WAITING != 0
+            && (waiting & !WAITING) >> 32 == u64::from(entry)
+            && is_allowed(allowed as u32, waiting as u32)
+            && table
+                .waiting
+                .compare_exchange(waiting, 0, SeqCst, SeqCst)
+                .is_ok()
+        {
+            unsafe { wgpu_parent_throttle_table_signal(self.object) }
+        }
     }
 }
 
-impl Drop for ThrottleIpc {
+impl Drop for ThrottleTableIpc {
     fn drop(&mut self) {
-        unsafe { wgpu_parent_throttle_delete(self.object) }
+        unsafe { wgpu_parent_throttle_table_delete(self.object) }
     }
-}
-
-/// What a `Pacer` paces.
-#[derive(Clone, Copy)]
-enum PacerTarget {
-    Submits(id::QueueId),
-    Frames(RemoteTextureOwnerId),
 }
 
 struct PacerState {
@@ -689,8 +842,10 @@ struct PacerState {
 /// Keeps the content process within a limit of submits on a queue, or frames
 /// on a canvas, that it has sent but the GPU hasn't finished. Keeps only
 /// counts, so a hostile content process can't grow it.
-struct Pacer {
-    ipc: ThrottleIpc,
+pub(crate) struct Pacer {
+    table: Arc<ThrottleTableIpc>,
+    entry: u32,
+    generation: u64,
     max_in_flight: NonZeroU32,
     unit: &'static str,
     limit_row: String,
@@ -700,40 +855,25 @@ struct Pacer {
 }
 
 impl Pacer {
-    /// Sets up the throttle of `actor`'s `target`. Returns `None`, after which
-    /// it is simply unpaced, if its limit is off or the setup fails. Must be
-    /// called on the `WebGPUParent`'s thread.
-    fn new(parent: WebGPUParentPtr, actor: ProfilerActor, target: PacerTarget) -> Option<Pacer> {
-        let max_in_flight = NonZeroU32::new(match target {
-            PacerTarget::Submits(_) => {
-                static_prefs::pref!("dom.webgpu.max-in-flight-submits-per-queue")
-            }
-            PacerTarget::Frames(_) => {
-                static_prefs::pref!("dom.webgpu.max-frames-in-flight-per-canvas")
-            }
-        })?;
-        let object = match target {
-            PacerTarget::Submits(queue_id) => unsafe {
-                wgpu_parent_create_queue_submit_throttle(parent, queue_id)
-            },
-            PacerTarget::Frames(canvas_id) => unsafe {
-                wgpu_parent_create_frame_throttle(parent, canvas_id)
-            },
-        };
-        if object.is_null() {
-            return None;
-        }
-        let ipc = ThrottleIpc {
-            object,
-            header: unsafe { wgpu_parent_throttle_header(object) }.cast(),
-        };
+    /// Paces `actor`'s `target` with `entry` of `table`, which the content
+    /// process chose. Returns `None`, after which `target` is simply unpaced,
+    /// if its limit is off or `entry` is out of range. Must be called on the
+    /// `WebGPUParent`'s thread.
+    pub(crate) fn new(
+        table: Arc<ThrottleTableIpc>,
+        actor: ProfilerActor,
+        target: ThrottleTarget,
+        entry: u32,
+    ) -> Option<Arc<Pacer>> {
+        let max_in_flight = table.max_in_flight(target.kind())?;
+        let generation = table.claim(entry)?;
         let (unit, in_flight_row, limit_row) = match target {
-            PacerTarget::Submits(queue_id) => (
+            ThrottleTarget::Submits(queue_id) => (
                 "submits in flight",
                 queue_profiler_name(actor, ProfilerRow::SubmitsInFlight, queue_id),
                 queue_profiler_name(actor, ProfilerRow::SubmitLimitReached, queue_id),
             ),
-            PacerTarget::Frames(canvas_id) => (
+            ThrottleTarget::Frames(canvas_id) => (
                 "frames in flight",
                 canvas_profiler_name(actor, ProfilerRow::FramesInFlight, canvas_id),
                 canvas_profiler_name(actor, ProfilerRow::FrameLimitReached, canvas_id),
@@ -741,7 +881,9 @@ impl Pacer {
         };
         let thread = MarkerThreadId::current_thread();
         let pacer = Pacer {
-            ipc,
+            table,
+            entry,
+            generation,
             max_in_flight,
             unit,
             limit_row,
@@ -754,7 +896,7 @@ impl Pacer {
             }),
         };
         pacer.update_allowance(&mut pacer.state.lock().unwrap());
-        Some(pacer)
+        Some(Arc::new(pacer))
     }
 
     /// Counts a submit or frame as received, in the order the content process
@@ -785,21 +927,13 @@ impl Pacer {
         } else if state.throttled_since.is_none() {
             state.throttled_since = Some(ProfilerTime::now());
         }
-        let header = self.ipc.header();
-        header.received.store(state.received, SeqCst);
-        header.finished.store(state.finished, SeqCst);
-        header.allowed_seq.store(allowed, SeqCst);
-
-        let waiting = header.waiting_for_seq.load(SeqCst);
-        if waiting != 0
-            && waiting <= allowed
-            && header
-                .waiting_for_seq
-                .compare_exchange(waiting, 0, SeqCst, SeqCst)
-                .is_ok()
-        {
-            self.ipc.signal();
-        }
+        self.table.update(
+            self.entry,
+            self.generation,
+            state.received,
+            state.finished,
+            allowed,
+        );
     }
 
     fn end_throttle(&self, state: &mut PacerState) {
@@ -900,49 +1034,22 @@ impl FrameEnds {
 }
 
 /// The pacing and profiler state of a live queue.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct QueuePacing {
-    /// `None` if the queue's submits aren't paced.
-    submit_pacer: Option<Arc<Pacer>>,
+    /// `None` until the content process asks for the queue's submits to be
+    /// paced, which it may never do.
+    pub(crate) submit_pacer: Option<Arc<Pacer>>,
     profiler_slots: SharedProfilerSlots,
     frame_ends: SharedFrameEnds,
 }
 
-impl QueuePacing {
-    /// Must be called on the `WebGPUParent`'s thread.
-    pub(crate) fn new(
-        parent: WebGPUParentPtr,
-        actor: ProfilerActor,
-        queue_id: id::QueueId,
-    ) -> QueuePacing {
-        QueuePacing {
-            submit_pacer: Pacer::new(parent, actor, PacerTarget::Submits(queue_id)).map(Arc::new),
-            profiler_slots: SharedProfilerSlots::default(),
-            frame_ends: SharedFrameEnds::default(),
-        }
-    }
-}
-
 /// The pacing and profiler state of a live swap chain.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct CanvasPacing {
-    /// `None` if the canvas's frames aren't paced.
-    frame_pacer: Option<Arc<Pacer>>,
+    /// `None` until the content process asks for the canvas's frames to be
+    /// paced, which it may never do.
+    pub(crate) frame_pacer: Option<Arc<Pacer>>,
     profiler_slots: SharedProfilerSlots,
-}
-
-impl CanvasPacing {
-    /// Must be called on the `WebGPUParent`'s thread.
-    pub(crate) fn new(
-        parent: WebGPUParentPtr,
-        actor: ProfilerActor,
-        canvas_id: RemoteTextureOwnerId,
-    ) -> CanvasPacing {
-        CanvasPacing {
-            frame_pacer: Pacer::new(parent, actor, PacerTarget::Frames(canvas_id)).map(Arc::new),
-            profiler_slots: SharedProfilerSlots::default(),
-        }
-    }
 }
 
 /// Records a present's row, and counts its frame as done, when dropped. C++

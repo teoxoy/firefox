@@ -13,7 +13,8 @@ use crate::{
 };
 use crate::{
     submit_throttle::{
-        CanvasPacing, MessageProfilerInfo, ProfilerActor, QueuePacing, QueueSubmitGuard,
+        CanvasPacing, MessageProfilerInfo, Pacer, ProfilerActor, QueuePacing, QueueSubmitGuard,
+        ThrottleTableIpc, ThrottleTarget,
     },
     RemoteTextureOwnerId,
 };
@@ -48,7 +49,7 @@ use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::raw::{c_char, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[allow(unused_imports)]
@@ -323,6 +324,10 @@ pub struct Global {
     queues: Mutex<HashMap<id::QueueId, QueuePacing>>,
     canvases: Mutex<HashMap<RemoteTextureOwnerId, CanvasPacing>>,
 
+    /// Shared by the actor's pacers. Set up with the first device, and `None`
+    /// if nothing is paced.
+    throttle_table: OnceLock<Option<Arc<ThrottleTableIpc>>>,
+
     /// The XPCOM task queue for polling wgpu-core devices.
     ///
     /// All polling of wgpu devices should be done by spawning async
@@ -573,6 +578,27 @@ impl Global {
         )
     }
 
+    /// Paces `target` with `entry` of the throttle table, as the content
+    /// process asked. Must be called on the `WebGPUParent`'s thread.
+    fn set_throttle(&self, target: ThrottleTarget, entry: u32) {
+        let Some(table) = self.throttle_table.get().cloned().flatten() else {
+            return;
+        };
+        let new_pacer = || Pacer::new(table, self.profiler_actor(), target, entry);
+        match target {
+            ThrottleTarget::Submits(queue_id) => {
+                if let Some(pacing) = self.queues.lock().unwrap().get_mut(&queue_id) {
+                    pacing.submit_pacer = new_pacer();
+                }
+            }
+            ThrottleTarget::Frames(canvas_id) => {
+                if let Some(pacing) = self.canvases.lock().unwrap().get_mut(&canvas_id) {
+                    pacing.frame_pacer = new_pacer();
+                }
+            }
+        }
+    }
+
     /// Must be called on the `WebGPUParent`'s thread.
     pub(crate) fn profiler_actor(&self) -> ProfilerActor {
         unsafe { wgpu_parent_profiler_actor(self.owner) }
@@ -661,6 +687,7 @@ pub extern "C" fn wgpu_server_new(owner: WebGPUParentPtr) -> *mut Global {
         swap_chain_configs: Mutex::new(HashMap::new()),
         queues: Mutex::new(HashMap::new()),
         canvases: Mutex::new(HashMap::new()),
+        throttle_table: OnceLock::new(),
         poll_queue,
     };
     Box::into_raw(Box::new(global))
@@ -3260,8 +3287,16 @@ unsafe fn process_message(
                     set_uncaptured_error_handler(global, device_id);
                     set_device_lost_handler(global, device_id);
                     wgpu_parent_post_request_device(global.owner, device_id);
-                    let pacing = QueuePacing::new(global.owner, global.profiler_actor(), queue_id);
-                    global.queues.lock().unwrap().insert(queue_id, pacing);
+                    // The content process needs the table before it has a
+                    // queue to pace.
+                    global
+                        .throttle_table
+                        .get_or_init(|| ThrottleTableIpc::new(global.owner).map(Arc::new));
+                    global
+                        .queues
+                        .lock()
+                        .unwrap()
+                        .insert(queue_id, QueuePacing::default());
                     // Not the limits we were asked for: wgpu-core adjusts them
                     // per <https://www.w3.org/TR/webgpu/#a-new-device>.
                     global.device_limits(device_id)
@@ -3433,16 +3468,11 @@ unsafe fn process_message(
                 // steps of `GPUCanvasContext.configure`.
                 global.device_handle_error(device_id, err, None, "GPUCanvasContext.configure");
             } else {
-                let pacing = CanvasPacing::new(
-                    global.owner,
-                    global.profiler_actor(),
-                    remote_texture_owner_id,
-                );
                 global
                     .canvases
                     .lock()
                     .unwrap()
-                    .insert(remote_texture_owner_id, pacing);
+                    .insert(remote_texture_owner_id, CanvasPacing::default());
                 wgpu_parent_create_swap_chain(
                     global.owner,
                     device_id,
@@ -3492,6 +3522,7 @@ unsafe fn process_message(
                 .remove(&remote_texture_owner_id);
             wgpu_parent_swap_chain_drop(global.owner, remote_texture_owner_id, txn_type, txn_id);
         }
+        Message::SetThrottle(target, entry) => global.set_throttle(target, entry),
 
         Message::DestroyBuffer(id) => {
             wgpu_server_dealloc_buffer_shmem(global.owner, id);

@@ -6,7 +6,6 @@ using mozilla::webgpu::RawId from "mozilla/webgpu/WebGPUTypes.h";
 using mozilla::webgpu::ExternalTextureSourceDescriptor from "mozilla/webgpu/WebGPUTypes.h";
 [MoveOnly] using mozilla::ipc::MutableSharedMemoryHandle from "mozilla/ipc/SharedMemoryHandle.h";
 [MoveOnly] using mozilla::CrossProcessSemaphoreHandle from "mozilla/ipc/CrossProcessSemaphore.h";
-using mozilla::layers::RemoteTextureOwnerId from "mozilla/layers/LayersTypes.h";
 
 include "mozilla/ipc/ByteBufUtils.h";
 include "mozilla/layers/LayersMessageUtils.h";
@@ -41,17 +40,10 @@ parent:
 child:
   async ServerMessage(ByteBuf buf);
 
-  // Sent before the queue's device is reported as created. `header` holds a
-  // `ThrottleHeader` for the queue's submits, and `wakeup` is signaled when it
-  // changes.
-  async SetQueueSubmitThrottle(RawId queueId,
-                               MutableSharedMemoryHandle header,
-                               CrossProcessSemaphoreHandle wakeup);
-
-  // Sent once the swap chain is created, so possibly after its first frames.
-  // Like the above, for the canvas's frames.
-  async SetFrameThrottle(RemoteTextureOwnerId ownerId,
-                         MutableSharedMemoryHandle header,
+  // Sent at most once, before the first device is reported as created.
+  // `table` holds the `ThrottleTable` of the actor's paced queues and
+  // canvases, and `wakeup` is signaled when it changes.
+  async SetThrottleTable(MutableSharedMemoryHandle table,
                          CrossProcessSemaphoreHandle wakeup);
 
   async __delete__();

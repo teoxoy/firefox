@@ -6428,7 +6428,7 @@
 
 # How many submissions per GPUQueue may be in flight (sent but not finished by
 # the GPU) before GPUQueue.submit() blocks. 0 means unbounded. Read in the GPU
-# process when a device is created.
+# process when a content-process thread creates its first device.
 - name: dom.webgpu.max-in-flight-submits-per-queue
   type: RelaxedAtomicUint32
   value: 16
@@ -6437,7 +6437,7 @@
 
 # How many presented frames per WebGPU canvas may be unfinished on the GPU
 # before the getCurrentTexture() that starts the next frame blocks. 0 means
-# unbounded. Read in the GPU process when a canvas is configured.
+# unbounded. Read like the above.
 - name: dom.webgpu.max-frames-in-flight-per-canvas
   type: RelaxedAtomicUint32
   value: 2

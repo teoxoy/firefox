@@ -171,7 +171,12 @@ void CanvasContext::Configure(const dom::GPUCanvasConfiguration& aConfig,
 
   mCurrentTexture->mTargetContext = this;
   mChild = aConfig.mDevice->GetChild();
-  mChild->ExpectFrameWaiter(*mRemoteTextureOwnerId);
+  mFrameThrottleEntry =
+      mChild->AllocThrottleEntry(ffi::WGPUThrottleKind_Frames);
+  if (mFrameThrottleEntry) {
+    ffi::wgpu_client_set_canvas_throttle(
+        mChild->GetClient(), mRemoteTextureOwnerId->mId, *mFrameThrottleEntry);
+  }
   if (mCanvasElement) {
     mWaitingCanvasRendererInitialized = true;
   }
@@ -193,10 +198,10 @@ void CanvasContext::Unconfigure() {
     ffi::wgpu_client_swap_chain_drop(
         mChild->GetClient(), mRemoteTextureOwnerId->mId, txn_type, txn_id);
   }
-  if (mChild && mRemoteTextureOwnerId) {
-    mChild->ForgetFrameWaiter(*mRemoteTextureOwnerId);
+  if (mChild && mFrameThrottleEntry) {
+    mChild->FreeThrottleEntry(*mFrameThrottleEntry);
   }
-  mFrameWaiter = ThrottleWaiter();
+  mFrameThrottleEntry = Nothing();
   mPresentedFrames = 0;
   mFrameStart = Nothing();
   mRemoteTextureOwnerId = Nothing();
@@ -256,14 +261,12 @@ RefPtr<Texture> CanvasContext::GetCurrentTexture(ErrorResult& aRv) {
 
 void CanvasContext::StartFrame() {
   const uint64_t contentStart = ffi::wgpu_raw_profiler_time();
-  if (!mFrameWaiter.mHeader) {
-    mFrameWaiter = mChild->TakeFrameWaiter(*mRemoteTextureOwnerId);
-  }
   // Only presented frames count, and those are already sent, so the GPU
   // process can finish them while this blocks.
-  mFrameStart =
-      Some(FrameStart{contentStart, mChild->WaitForThrottle(
-                                        mFrameWaiter, mPresentedFrames + 1)});
+  mFrameStart = Some(FrameStart{
+      contentStart,
+      mChild->WaitForThrottle(mFrameThrottleEntry, ffi::WGPUThrottleKind_Frames,
+                              mPresentedFrames + 1)});
 }
 
 void CanvasContext::MaybeQueueSwapChainPresent(

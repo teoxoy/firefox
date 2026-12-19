@@ -36,9 +36,18 @@ GPU_IMPL_JS_WRAP(Queue)
 Queue::Queue(Device* const aParent, RawId aId)
     : ObjectBase(aParent->GetChild(), aId, ffi::wgpu_client_drop_queue),
       ChildOf(aParent),
-      mSubmitWaiter(aParent->GetChild()->TakeQueueSubmitWaiter(aId)) {}
+      mThrottleEntry(aParent->GetChild()->AllocThrottleEntry(
+          ffi::WGPUThrottleKind_Submits)) {
+  if (mThrottleEntry) {
+    ffi::wgpu_client_set_queue_throttle(GetClient(), aId, *mThrottleEntry);
+  }
+}
 
-Queue::~Queue() = default;
+Queue::~Queue() {
+  if (mThrottleEntry) {
+    GetChild()->FreeThrottleEntry(*mThrottleEntry);
+  }
+}
 
 struct ExternalTextureWorkDoneHandler : dom::PromiseNativeHandler {
   NS_DECL_ISUPPORTS
@@ -107,8 +116,8 @@ void Queue::Submit(
     externalTextureSourceIds.AppendElement(externalTexture->Source()->GetId());
   }
 
-  const ffi::WGPUThrottleWait wait =
-      GetChild()->WaitForThrottle(mSubmitWaiter, ++mSentSubmits);
+  const ffi::WGPUThrottleWait wait = GetChild()->WaitForThrottle(
+      mThrottleEntry, ffi::WGPUThrottleKind_Submits, ++mSentSubmits);
   ffi::wgpu_client_queue_submit(
       GetClient(), GetId(), {list.Elements(), list.Length()},
       {swapChainTextures.Elements(), swapChainTextures.Length()},

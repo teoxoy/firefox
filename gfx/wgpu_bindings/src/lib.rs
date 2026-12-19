@@ -319,6 +319,8 @@ pub(crate) enum Message<'a> {
         txn_type: RemoteTextureTxnType,
         txn_id: RemoteTextureTxnId,
     },
+    /// Paces a queue or canvas with an entry of the actor's `ThrottleTable`.
+    SetThrottle(crate::submit_throttle::ThrottleTarget, u32),
 
     DestroyBuffer(id::BufferId),
     DestroyTexture(id::TextureId),

@@ -7,7 +7,6 @@
 
 #include "ObjectModel.h"
 #include "mozilla/layers/LayersTypes.h"
-#include "mozilla/webgpu/ThrottleWaiter.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
 #include "mozilla/webgpu/ffi/wgpu.h"
 #include "mozilla/webrender/WebRenderAPI.h"
@@ -121,9 +120,10 @@ class CanvasContext final : public nsICanvasRenderingContextInternal,
   bool mUseSharedTextureInSwapChain = false;
   bool mNewTextureRequested = false;
 
-  // The swap chain's frame throttle, and how many frames it has presented.
-  ThrottleWaiter mFrameWaiter;
-  uint64_t mPresentedFrames = 0;
+  // The swap chain's entry of the throttle table, if its frames are paced, and
+  // how many frames it has presented.
+  Maybe<uint32_t> mFrameThrottleEntry;
+  uint32_t mPresentedFrames = 0;
   // For the next present's profiler markers: when the first
   // getCurrentTexture() since the last present started the frame, from
   // wgpu_raw_profiler_time, and what waiting for the throttle saw.

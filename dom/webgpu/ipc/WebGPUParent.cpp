@@ -43,40 +43,11 @@ namespace mozilla::webgpu {
 
 static mozilla::LazyLogModule sLogger("WebGPU");
 
-// The GPU-process end of a submit or frame throttle, owned by the Rust pacer.
-struct ThrottleIpc {
+// The GPU-process end of an actor's throttle table, owned by Rust.
+struct ThrottleTableIpc {
   ipc::SharedMemoryMapping mMapping;
   UniquePtr<CrossProcessSemaphore> mWakeup;
 };
-
-// Creates a throttle's shared memory and semaphore, and hands their handles to
-// aSend to send to the content process. Returns null on failure.
-template <typename Send>
-static ThrottleIpc* CreateThrottle(const char* aName, Send&& aSend) {
-  auto headerHandle =
-      ipc::shared_memory::Create(ffi::wgpu_throttle_header_size());
-  if (!headerHandle) {
-    return nullptr;
-  }
-  auto mapping = headerHandle.Map();
-  if (!mapping) {
-    return nullptr;
-  }
-  UniquePtr<CrossProcessSemaphore> wakeup(
-      CrossProcessSemaphore::Create(aName, 0));
-  if (!wakeup) {
-    return nullptr;
-  }
-  CrossProcessSemaphoreHandle wakeupHandle = wakeup->CloneHandle();
-  // On POSIX, Create() keeps an fd open just so CloneHandle() can work. We
-  // only clone once, so close it rather than hold an fd per throttle.
-  wakeup->CloseHandle();
-  if (!IsHandleValid(wakeupHandle) ||
-      !aSend(std::move(headerHandle), std::move(wakeupHandle))) {
-    return nullptr;
-  }
-  return new ThrottleIpc{std::move(mapping), std::move(wakeup)};
-}
 
 namespace ffi {
 
@@ -456,39 +427,43 @@ extern void wgpu_parent_weak_ptr_delete(void* aWeakPtr) {
   delete static_cast<WeakPtr<WebGPUParent>*>(aWeakPtr);
 }
 
-extern void* wgpu_parent_create_queue_submit_throttle(
-    WGPUWebGPUParentPtr aParent, WGPUQueueId aQueueId) {
+extern void* wgpu_parent_create_throttle_table(WGPUWebGPUParentPtr aParent) {
   auto* parent = static_cast<WebGPUParent*>(aParent);
-  return CreateThrottle("WebGPUQueueSubmitThrottle",
-                        [&](ipc::MutableSharedMemoryHandle&& aHeader,
-                            CrossProcessSemaphoreHandle&& aWakeup) {
-                          return parent->SendSetQueueSubmitThrottle(
-                              aQueueId, std::move(aHeader), std::move(aWakeup));
-                        });
+  auto tableHandle = ipc::shared_memory::Create(wgpu_throttle_table_size());
+  if (!tableHandle) {
+    return nullptr;
+  }
+  auto mapping = tableHandle.Map();
+  if (!mapping) {
+    return nullptr;
+  }
+  UniquePtr<CrossProcessSemaphore> wakeup(
+      CrossProcessSemaphore::Create("WebGPUThrottleTable", 0));
+  if (!wakeup) {
+    return nullptr;
+  }
+  CrossProcessSemaphoreHandle wakeupHandle = wakeup->CloneHandle();
+  // On POSIX, Create() keeps an fd open just so CloneHandle() can work. We
+  // only clone once, so close it rather than hold an fd per actor.
+  wakeup->CloseHandle();
+  if (!IsHandleValid(wakeupHandle) ||
+      !parent->SendSetThrottleTable(std::move(tableHandle),
+                                    std::move(wakeupHandle))) {
+    return nullptr;
+  }
+  return new ThrottleTableIpc{std::move(mapping), std::move(wakeup)};
 }
 
-extern void* wgpu_parent_create_frame_throttle(
-    WGPUWebGPUParentPtr aParent, WGPURemoteTextureOwnerId aCanvasId) {
-  auto* parent = static_cast<WebGPUParent*>(aParent);
-  return CreateThrottle("WebGPUFrameThrottle",
-                        [&](ipc::MutableSharedMemoryHandle&& aHeader,
-                            CrossProcessSemaphoreHandle&& aWakeup) {
-                          return parent->SendSetFrameThrottle(
-                              layers::RemoteTextureOwnerId{aCanvasId},
-                              std::move(aHeader), std::move(aWakeup));
-                        });
+extern const void* wgpu_parent_throttle_table_memory(void* aTable) {
+  return static_cast<ThrottleTableIpc*>(aTable)->mMapping.Address();
 }
 
-extern const void* wgpu_parent_throttle_header(void* aThrottle) {
-  return static_cast<ThrottleIpc*>(aThrottle)->mMapping.Address();
+extern void wgpu_parent_throttle_table_signal(void* aTable) {
+  static_cast<ThrottleTableIpc*>(aTable)->mWakeup->Signal();
 }
 
-extern void wgpu_parent_throttle_signal(void* aThrottle) {
-  static_cast<ThrottleIpc*>(aThrottle)->mWakeup->Signal();
-}
-
-extern void wgpu_parent_throttle_delete(void* aThrottle) {
-  delete static_cast<ThrottleIpc*>(aThrottle);
+extern void wgpu_parent_throttle_table_delete(void* aTable) {
+  delete static_cast<ThrottleTableIpc*>(aTable);
 }
 
 }  // namespace ffi

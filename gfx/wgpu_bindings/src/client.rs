@@ -971,6 +971,28 @@ pub extern "C" fn wgpu_client_swap_chain_drop(
     client.queue_message(&message);
 }
 
+/// `entry` is from `wgpu_client_throttle_entry_claim`.
+#[no_mangle]
+pub extern "C" fn wgpu_client_set_queue_throttle(
+    client: &Client,
+    queue_id: id::QueueId,
+    entry: u32,
+) {
+    let target = crate::submit_throttle::ThrottleTarget::Submits(queue_id);
+    client.queue_message(&Message::SetThrottle(target, entry));
+}
+
+/// `entry` is from `wgpu_client_throttle_entry_claim`.
+#[no_mangle]
+pub extern "C" fn wgpu_client_set_canvas_throttle(
+    client: &Client,
+    canvas_id: crate::RemoteTextureOwnerId,
+    entry: u32,
+) {
+    let target = crate::submit_throttle::ThrottleTarget::Frames(canvas_id);
+    client.queue_message(&Message::SetThrottle(target, entry));
+}
+
 /// `content_start` is when the `GPUQueue.submit()` call started, from
 /// `wgpu_raw_profiler_time`, and `wait` is from `wgpu_client_throttle_wait`.
 #[no_mangle]

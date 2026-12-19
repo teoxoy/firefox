@@ -7,17 +7,18 @@
 
 #include <deque>
 #include <unordered_map>
+#include <vector>
 
 #include "mozilla/MozPromise.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/ipc/CrossProcessSemaphore.h"
+#include "mozilla/ipc/SharedMemoryMapping.h"
 #include "mozilla/webgpu/Adapter.h"
 #include "mozilla/webgpu/Device.h"
 #include "mozilla/webgpu/Instance.h"
 #include "mozilla/webgpu/PWebGPUChild.h"
 #include "mozilla/webgpu/SupportedFeatures.h"
 #include "mozilla/webgpu/SupportedLimits.h"
-#include "mozilla/webgpu/ThrottleWaiter.h"
 #include "mozilla/webgpu/ffi/wgpu.h"
 
 namespace mozilla {
@@ -171,38 +172,33 @@ class WebGPUChild final : public PWebGPUChild {
   // we know these will be resolved FIFO.
   std::unordered_map<ffi::WGPUQueueId, std::deque<RefPtr<dom::Promise>>>
       mPendingOnSubmittedWorkDonePromises;
-  // Held until the queue's `Queue` object is created.
-  std::unordered_map<RawId, ThrottleWaiter> mPendingQueueSubmitWaiters;
-  // Keyed by the ids of live swap chains, with empty waiters until their
-  // throttle arrives, and held until their CanvasContext takes them.
-  std::unordered_map<uint64_t, ThrottleWaiter> mPendingFrameWaiters;
+  // The throttle table shared with the GPU process, and the semaphore it
+  // signals when the table changes. Null if the GPU process paces nothing.
+  ipc::SharedMemoryMapping mThrottleTableMapping;
+  const ffi::WGPUThrottleTable* mThrottleTable = nullptr;
+  UniquePtr<CrossProcessSemaphore> mThrottleWakeup;
+  // The table's entries that were freed, and how many it has handed out.
+  std::vector<uint32_t> mFreeThrottleEntries;
+  uint32_t mUsedThrottleEntries = 0;
 
   void ClearActorState();
 
  public:
   ipc::IPCResult RecvServerMessage(const ipc::ByteBuf& aByteBuf);
-  ipc::IPCResult RecvSetQueueSubmitThrottle(
-      RawId aQueueId, MutableSharedMemoryHandle&& aHeader,
-      CrossProcessSemaphoreHandle&& aWakeup);
+  ipc::IPCResult RecvSetThrottleTable(MutableSharedMemoryHandle&& aTable,
+                                      CrossProcessSemaphoreHandle&& aWakeup);
 
-  ipc::IPCResult RecvSetFrameThrottle(
-      const layers::RemoteTextureOwnerId& aOwnerId,
-      MutableSharedMemoryHandle&& aHeader,
-      CrossProcessSemaphoreHandle&& aWakeup);
+  // Hands out an entry of the throttle table for a new queue or swap chain,
+  // which the caller then sends with wgpu_client_set_*_throttle. Nothing if
+  // aKind isn't paced or the table is full.
+  Maybe<uint32_t> AllocThrottleEntry(ffi::WGPUThrottleKind aKind);
+  void FreeThrottleEntry(uint32_t aEntry);
 
-  ThrottleWaiter TakeQueueSubmitWaiter(RawId aQueueId);
-
-  // A swap chain's CanvasContext expects its frame throttle once it creates
-  // the swap chain, takes it once it has arrived (an empty waiter until then),
-  // and forgets it once it drops the swap chain.
-  void ExpectFrameWaiter(const layers::RemoteTextureOwnerId& aOwnerId);
-  ThrottleWaiter TakeFrameWaiter(const layers::RemoteTextureOwnerId& aOwnerId);
-  void ForgetFrameWaiter(const layers::RemoteTextureOwnerId& aOwnerId);
-
-  // Blocks until aWaiter allows the submit or frame aSeq, or until the GPU
-  // process is unreachable. Returns at once if aWaiter is empty.
-  ffi::WGPUThrottleWait WaitForThrottle(const ThrottleWaiter& aWaiter,
-                                        uint64_t aSeq);
+  // Blocks until aEntry allows the submit or frame aSeq, or until the GPU
+  // process is unreachable. Returns at once if aEntry is Nothing.
+  ffi::WGPUThrottleWait WaitForThrottle(const Maybe<uint32_t>& aEntry,
+                                        ffi::WGPUThrottleKind aKind,
+                                        uint32_t aSeq);
 
   size_t QueueDataBuffer(ipc::ByteBuf&& bb);
   size_t QueueShmemHandle(ipc::MutableSharedMemoryHandle&& handle);
